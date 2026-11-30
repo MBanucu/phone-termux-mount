@@ -18,8 +18,8 @@ forward you would otherwise set up by hand.
 
 | Piece | Purpose |
 |---|---|
-| `phone-termux-mount.service` | runs as **your user**, sshfs mounting `/data/data/com.termux/files/home` in the foreground. Its `ExecStartPre` first clears a stale mountpoint (see [Troubleshooting](#troubleshooting)), then differs by transport: `adb` waits for the phone, creates `adb forward tcp:8022 tcp:8022`, then checks sshd; `direct` only checks sshd. In both cases the phone is asked to start sshd through the [`termux-adb-bridge`](https://github.com/MBanucu/termux-adb-bridge) app when it does not answer |
-| `phone-termux-mount-watchdog.timer` | every 2 min, probes sshd **and** the mountpoint itself; when a mount that claims to be `active` no longer answers, restarts the mount unit so it resyncs instead of sitting there dead |
+| `phone-termux-mount.service` | runs as **your user**, sshfs mounting `/data/data/com.termux/files/home` in the foreground. Its `ExecStartPre` first clears a stale mountpoint (see [Troubleshooting](#troubleshooting)), then differs by transport: `adb` waits for the phone, creates `adb forward tcp:8022 tcp:8022`, then checks sshd; `direct` only checks sshd. In both cases the phone is asked to start sshd through the [`termux-adb-bridge`](https://github.com/MBanucu/termux-adb-bridge) app when it does not answer. `ExecStop` unmounts with a lazy fallback, and a mount that stays busy is a degraded stop rather than a failed one |
+| `phone-termux-mount-watchdog.timer` | every 2 min, probes sshd over **both** the Wi-Fi address and the adb forward, **and** the mountpoint itself; when a mount that claims to be `active` no longer answers, restarts the mount unit so it resyncs instead of sitting there dead |
 
 The mount is started at boot and restarted every 30 s while the phone is unreachable, so
 replugging or rebooting the phone heals on its own. Because sshfs runs as your user,
@@ -88,6 +88,7 @@ imports = [ "${builtins.fetchTarball "https://github.com/MBanucu/phone-termux-mo
 |---|---|---|
 | `enable` | `false` | turn the module on |
 | `transport` | `"adb"` | `adb` for the forward over adb, `direct` for ssh straight to the phone's sshd |
+| `connection` | `"auto"` | `auto` tries `wifi.host` then the adb forward, `wifi` pins Wi-Fi, `usb` pins the adb forward |
 | `user` | — | local account owning the mountpoint, running the adb forward |
 | `remoteUser` | — | Termux's Linux user (`whoami` in Termux, e.g. `u0_a514`) |
 | `sshHost` | `"127.0.0.1"` | host of the adb forward |
@@ -147,6 +148,31 @@ Run the helper on its own with:
 $ nix run github:MBanucu/phone-termux-mount#phone-connect
 $ PHONE_HOST=192.168.77.232 nix run .#phone-connect
 ```
+
+## Wi-Fi down, cable in
+
+A phone whose Wi-Fi dropped is not a dead phone. With the default
+`connection = "auto"`, the mount, the pre-start probe and the watchdog all try
+`wifi.host` first and then `127.0.0.1:8022`, where an `adb forward` still reaches
+the same sshd over USB — even when `transport = "direct"`, whose whole point is
+that it otherwise needs no adb. The pre-start step creates that forward when the
+Wi-Fi address does not answer:
+
+```nix
+services.phoneTermuxMount = {
+  enable = true;
+  user = "michi";
+  remoteUser = "u0_a514";
+  transport = "direct";
+  wifi.host = "192.168.77.232";
+  connection = "auto";   # default: wifi, then adb
+};
+```
+
+Pin `connection = "wifi"` to refuse the cable fallback, or `"usb"` to use only
+the adb forward. The error messages now name both routes they tried, so "is
+Termux running?" no longer appears as the only suspect when the cable is plainly
+attached.
 
 ## sshd at boot
 
@@ -244,6 +270,23 @@ $ /run/wrappers/bin/fusermount3 -u ~/phone-termux     # or -uz if that refuses
 $ sudo systemctl restart phone-termux-mount
 ```
 
+**A restart fails with `Device or resource busy`.** Someone — a shell, an editor, an
+agent session — has its cwd inside `~/phone-termux`, which is the normal reason this
+module exists. A plain `fusermount3 -u` refuses that, so `ExecStop` now falls back to a
+lazy detach (`-uz`): the old tree stays visible to the processes already using it until
+they exit, and sshfs mounts a fresh one at the same path. If even the lazy detach is
+refused, the stop is logged as degraded instead of failing the unit, and the next start
+keeps the working mount rather than stacking a second sshfs on it. The restart still
+tears down the old mount, so those processes *will* notice; that is a consequence of
+recovering, not a new bug.
+
+To do the same by hand:
+
+```console
+$ /run/wrappers/bin/fusermount3 -u ~/phone-termux     # then -uz if it refuses
+$ sudo systemctl restart phone-termux-mount
+```
+
 **Slow directory listing.** Termux' home often holds huge trees (an Android SDK, for
 example). Browse targeted paths; do not `du -sh` the mount.
 
@@ -261,15 +304,18 @@ survivable — but it also means sshfs does **not** exit when sshd dies or the p
 off the network. The unit keeps saying `active` while the mount answers nothing.
 
 The watchdog closes that gap. Every `watchdog.interval` it does two probes. First the
-tunnel, as root with the mount's key:
+tunnel, as root with the mount's key, over every route the mount may use:
 
 ```console
-ssh -p 8022 … u0_a514@192.168.77.232 true
+ssh -p 8022 … u0_a514@192.168.77.232 true         # Wi-Fi
+ssh -p 8022 … u0_a514@127.0.0.1 true              # adb forward
 ```
 
-If that fails, the mount cannot be read either, so it restarts the unit straight away.
-Otherwise it probes the mount itself — one `stat` of the mountpoint, run as the mounting
-user because the mount is not `allow_other` and even root gets `EACCES` on a healthy one:
+A phone with Wi-Fi off but the cable attached answers on the second one, so that is a
+healthy tunnel, not a dead phone. Only when neither answers does it restart the unit
+straight away. Otherwise it probes the mount itself — one `stat` of the mountpoint, run
+as the mounting user because the mount is not `allow_other` and even root gets `EACCES`
+on a healthy one:
 
 ```console
 runuser -u michi -- timeout 10 stat -c %d /home/michi/phone-termux
@@ -280,9 +326,13 @@ either way it restarts `phone-termux-mount.service`. That matters because sshd c
 perfectly while the mountpoint is dead, which is exactly what a leftover sshfs looks like.
 
 A restart re-runs `ExecStartPre`, which clears a stale mountpoint, starts sshd over the
-bridge if adb can reach the phone, then mounts again. A unit that is already failing and
-retrying (`activating`) is left alone, so a phone that stays off does not cause a restart
-every two minutes.
+bridge if adb can reach the phone, then mounts again over whichever route answered. A
+unit that is already failing and retrying (`activating`) is left alone, so a phone that
+stays off does not cause a restart every two minutes.
+
+When it does restart, the watchdog says so in the journal: unmounting tears the mount
+out from under any shell, editor or agent whose cwd is inside it, so a killed session is
+a consequence of the recovery rather than a separate failure.
 
 The consequence: a dead mount heals within one interval instead of waiting for some
 unrelated access to trip over it. Check it with:
@@ -304,12 +354,15 @@ $ journalctl -u phone-termux-mount-watchdog -n 20
 
 ## Checks
 
-`nix flake check` exercises the two self-heal scripts — the pre-mount clear and the
-watchdog's decision — with stubbed `findmnt`, `fusermount3`, `ssh`, `runuser` and
-`systemctl`. No phone, FUSE mount, systemd or root is involved; the stubs record what was
-called and are told whether to fail, so the check covers which condition triggers a
-restart and that a mount left behind is cleared before sshfs sees it. It fails if the
-watchdog stops probing the mount, which is the regression it exists for:
+`nix flake check` exercises the self-heal scripts — the pre-mount clear, the unmount
+fallback, the endpoint choice, the sshd pre-start probe and the watchdog's decision —
+with stubbed `findmnt`, `fusermount3`, `ssh`, `adb`, `sshfs`, `runuser` and `systemctl`.
+No phone, FUSE mount, systemd or root is involved; the stubs record what was called and
+are told whether to fail, so the check covers which condition triggers a restart, that a
+mount left behind is cleared (or kept as degraded) before sshfs sees it, and that a
+Wi-Fi-down phone still mounts and probes through `127.0.0.1` when adb is attached. It
+fails if the watchdog stops probing the mount or stops trying the adb route, which are
+the regressions it exists for:
 
 ```console
 $ nix build -L .#checks.x86_64-linux.self-heal

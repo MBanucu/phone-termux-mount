@@ -1,9 +1,10 @@
-# Exercises the two self-heal scripts without a phone, a FUSE mount, systemd or
-# root, which is what `nix flake check` can offer: both scripts take the
+# Exercises the self-heal scripts without a phone, a FUSE mount, systemd or
+# root, which is what `nix flake check` can offer: the scripts take the
 # commands they call as arguments, so the check points them at stubs that record
 # what was called and are told whether to fail. What remains under test is the
 # logic that actually breaks on a real machine — which condition triggers a
-# restart, and whether a stale mountpoint is cleared before sshfs sees it.
+# restart, whether a stale mountpoint is cleared before sshfs sees it, and
+# whether a busy unmount or a Wi-Fi-less phone with an adb cable is handled.
 { pkgs }:
 let
   mountpoint = "/run/check-mountpoint";
@@ -28,6 +29,12 @@ let
     esac
     EOF
 
+    cat > $out/ls <<'EOF'
+    #!/bin/sh
+    # FAKE_MOUNT_RC=1 is a dead endpoint: even a getattr fails.
+    exit "''${FAKE_MOUNT_RC:-0}"
+    EOF
+
     cat > $out/systemctl <<'EOF'
     #!/bin/sh
     if [ "$1" = restart ]; then
@@ -39,7 +46,34 @@ let
 
     cat > $out/ssh <<'EOF'
     #!/bin/sh
-    exit "''${FAKE_SSH_RC:-0}"
+    # Answer per transport: the target is the user@host argument, so the
+    # Wi-Fi-down/adb-up case can be told apart from both links being down.
+    host=""
+    for arg in "$@"; do
+      case "$arg" in
+        *@*) host="''${arg#*@}" ;;
+      esac
+    done
+    case "$host" in
+      127.0.0.1) exit "''${FAKE_SSH_ADB_RC:-''${FAKE_SSH_RC:-0}}" ;;
+      *) exit "''${FAKE_SSH_WIFI_RC:-''${FAKE_SSH_RC:-0}}" ;;
+    esac
+    EOF
+
+    cat > $out/adb <<'EOF'
+    #!/bin/sh
+    if [ "$1" = devices ]; then
+      printf 'List of devices attached\nXPLO123\tdevice\n'
+      exit 0
+    fi
+    echo "adb $*" >> "''${FAKE_LOG:?}"
+    exit 0
+    EOF
+
+    cat > $out/sshfs <<'EOF'
+    #!/bin/sh
+    echo "sshfs $*" >> "''${FAKE_LOG:?}"
+    exit 0
     EOF
 
     cat > $out/runuser <<'EOF'
@@ -57,6 +91,40 @@ let
     inherit pkgs mountpoint;
     fusermount = "${stubs}/fusermount";
     findmnt = "${stubs}/findmnt";
+    ls = "${stubs}/ls";
+  };
+
+  unmount = import ./lib/unmount-mountpoint.nix {
+    inherit pkgs mountpoint;
+    fusermount = "${stubs}/fusermount";
+    findmnt = "${stubs}/findmnt";
+  };
+
+  mount = import ./lib/mount.nix {
+    inherit pkgs mountpoint;
+    port = 8022;
+    remoteUser = "u0_a1";
+    remotePath = "/data/data/com.termux/files/home";
+    identityFile = "/dev/null";
+    mountOptions = "Port=8022,IdentityFile=/dev/null";
+    connection = "auto";
+    wifiHost = "192.0.2.1";
+    adbHost = "127.0.0.1";
+    ssh = "${stubs}/ssh";
+    sshfs = "${stubs}/sshfs";
+    findmnt = "${stubs}/findmnt";
+  };
+
+  ensureSshd = import ./lib/ensure-sshd.nix {
+    inherit pkgs;
+    host = "192.0.2.1";
+    adbHost = "127.0.0.1";
+    connection = "auto";
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    startSshd = true;
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
   };
 
   watchdog = import ./lib/watchdog.nix {
@@ -67,7 +135,9 @@ let
     systemctl = "${stubs}/systemctl";
     ssh = "${stubs}/ssh";
     runuser = "${stubs}/runuser";
-    host = "192.0.2.1";
+    host = "127.0.0.1";
+    wifiHost = "192.0.2.1";
+    connection = "auto";
     remoteUser = "u0_a1";
     identityFile = "/dev/null";
   };
@@ -112,20 +182,78 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   prep "$mp" zu-only
   grep -qxF "fusermount -uz $mp" "$FAKE_LOG" || fail "no fallback: $(cat "$FAKE_LOG")"
 
-  echo "--- preparer: an endpoint it cannot clear stops the start ---"
+  echo "--- preparer: busy but readable is degraded, not a failed start ---"
   : > "$FAKE_LOG"
-  if msg=$(prep "$mp" fail 2>&1); then
-    fail "let sshfs start on a mountpoint it could not clear"
+  msg=$(FAKE_MOUNT_TARGET="$mp" FAKE_FUSERMOUNT=fail FAKE_MOUNT_RC=0 \
+    PHONE_MOUNTPOINT=$mp ${prepare} 2>&1) || {
+    fail "failed the start although the existing mount still answers: $msg"
+  }
+  case "$msg" in
+    *"degraded"*"lazy unmount"*"keeping the existing mount"*) ;;
+    *) fail "did not report the busy mount as degraded: $msg" ;;
+  esac
+
+  echo "--- preparer: a dead endpoint that cannot be detached still stops the start ---"
+  : > "$FAKE_LOG"
+  if msg=$(FAKE_MOUNT_TARGET="$mp" FAKE_FUSERMOUNT=fail FAKE_MOUNT_RC=1 \
+    PHONE_MOUNTPOINT=$mp ${prepare} 2>&1); then
+    fail "let sshfs start on a dead mountpoint it could not clear"
   fi
   case "$msg" in
-    *"could not unmount"*"-uz"*) ;;
+    *"dead mountpoint"*"-uz"*) ;;
     *) fail "gave no way out: $msg" ;;
   esac
+
+  echo "--- unmount: nothing mounted is a silent no-op ---"
+  : > "$FAKE_LOG"
+  FAKE_MOUNT_TARGET=/ PHONE_MOUNTPOINT=$mp ${unmount}
+  [ ! -s "$FAKE_LOG" ] || fail "unmounted something that was not mounted: $(cat "$FAKE_LOG")"
+
+  echo "--- unmount: a busy mount is detached lazily ---"
+  : > "$FAKE_LOG"
+  FAKE_MOUNT_TARGET=$mp FAKE_FUSERMOUNT=zu-only PHONE_MOUNTPOINT=$mp ${unmount}
+  grep -qxF "fusermount -u $mp" "$FAKE_LOG" || fail "did not try a plain unmount: $(cat "$FAKE_LOG")"
+  grep -qxF "fusermount -uz $mp" "$FAKE_LOG" || fail "did not fall back to -uz: $(cat "$FAKE_LOG")"
+
+  echo "--- unmount: still busy is reported as degraded, not fatal on stop ---"
+  if msg=$(FAKE_MOUNT_TARGET=$mp FAKE_FUSERMOUNT=fail \
+    PHONE_MOUNTPOINT=$mp ${unmount} 2>&1); then
+    fail "reported success although the mount stayed busy"
+  fi
+  case "$msg" in
+    *"could not unmount"*"degraded state"*) ;;
+    *) fail "did not explain the degraded stop: $msg" ;;
+  esac
+
+  echo "--- ensure-sshd: Wi-Fi down, the adb forward saves the start ---"
+  : > "$FAKE_LOG"
+  msg=$(FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 ${ensureSshd} 2>&1) || {
+    fail "gave up although the adb forward answered: $msg"
+  }
+  case "$msg" in
+    *"sshd answered over the adb forward"*) ;;
+    *) fail "did not use the adb forward: $msg" ;;
+  esac
+  grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
+    || fail "did not create the forward: $(cat "$FAKE_LOG")"
+
+  echo "--- mount: falls back to 127.0.0.1 when Wi-Fi is down ---"
+  : > "$FAKE_LOG"
+  FAKE_MOUNT_TARGET=/ FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 \
+    PHONE_MOUNTPOINT=$mp ${mount}
+  grep -qF 'u0_a1@127.0.0.1:/data/data/com.termux/files/home' "$FAKE_LOG" \
+    || fail "did not mount through the adb forward: $(cat "$FAKE_LOG")"
 
   echo "--- watchdog: healthy mount is left alone ---"
   : > "$FAKE_LOG"
   wd active 0 0
   [ "$(restarts)" = 0 ] || fail "restarted a healthy mount"
+
+  echo "--- watchdog: Wi-Fi down but adb forwarding is healthy ---"
+  : > "$FAKE_LOG"
+  FAKE_UNIT_STATE=active FAKE_MOUNT_RC=0 \
+    FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 PHONE_MOUNTPOINT=$mp ${watchdog}
+  [ "$(restarts)" = 0 ] || fail "restarted a phone that answers over adb"
 
   echo "--- watchdog: a unit already retrying is left alone ---"
   : > "$FAKE_LOG"
@@ -138,8 +266,12 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
 
   echo "--- watchdog: sshd gone restarts ---"
   : > "$FAKE_LOG"
-  wd active 1 0
+  msg=$(wd active 1 0)
   [ "$(restarts)" = 1 ] || fail "did not restart when sshd stopped answering"
+  case "$msg" in
+    *"cwd under it"*) ;;
+    *) fail "did not warn that the restart disturbs work under the mount: $msg" ;;
+  esac
 
   echo "--- watchdog: a dead mount restarts even though sshd answers ---"
   : > "$FAKE_LOG"

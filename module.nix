@@ -5,15 +5,6 @@ let
 
   username = cfg.user;
 
-  # The login name must live in the host spec; sshfs rejects `-o User=`.
-  # In direct mode the phone's sshd is reached over the network, so no adb
-  # forward is involved at all.
-  what =
-    if cfg.transport == "direct" then
-      "${cfg.remoteUser}@${if cfg.wifi.host != "" then cfg.wifi.host else cfg.sshHost}:${cfg.remotePath}"
-    else
-      "${cfg.remoteUser}@${cfg.sshHost}:${cfg.remotePath}";
-
   # No uid=/gid= here on purpose: NixOS assigns normal-user ids at activation,
   # so config.users.users.<name>.uid may be null at eval time. Running sshfs as
   # the user gets correct ownership from idmap=user without needing the number.
@@ -58,14 +49,36 @@ let
     inherit wifiSerial connectScript;
   };
 
-  # Where ssh actually lives, which is what the probe has to test.
-  probeHost =
-    if cfg.transport == "direct" && cfg.wifi.host != "" then cfg.wifi.host else cfg.sshHost;
+  # Where ssh actually lives, which is what the probe has to test. `auto`
+  # prefers the Wi-Fi address when one is configured and keeps the adb forward
+  # as the fallback, so a phone with Wi-Fi off but the cable in still mounts.
+  primaryHost =
+    if cfg.connection == "usb" then
+      cfg.sshHost
+    else if cfg.wifi.host != "" then
+      cfg.wifi.host
+    else
+      cfg.sshHost;
 
   ensureSshd = import ./lib/ensure-sshd.nix {
     inherit pkgs;
-    inherit (cfg) port remoteUser identityFile startSshd;
-    host = probeHost;
+    inherit (cfg) port remoteUser identityFile startSshd connection;
+    host = primaryHost;
+    adbHost = cfg.sshHost;
+  };
+
+  mountScript = import ./lib/mount.nix {
+    inherit pkgs;
+    inherit (cfg) port remoteUser remotePath mountpoint identityFile connection;
+    mountOptions = lib.concatStringsSep "," mountOptions;
+    wifiHost = cfg.wifi.host;
+    adbHost = cfg.sshHost;
+  };
+
+  unmount = import ./lib/unmount-mountpoint.nix {
+    inherit pkgs;
+    inherit (cfg) mountpoint;
+    fusermount = "${config.security.wrapperDir}/fusermount3";
   };
 
   # A sshfs that died without unmounting leaves a dead FUSE endpoint, and sshfs
@@ -79,8 +92,9 @@ let
 
   watchdog = import ./lib/watchdog.nix {
     inherit pkgs;
-    inherit (cfg) port remoteUser identityFile mountpoint user;
-    host = probeHost;
+    inherit (cfg) port remoteUser identityFile mountpoint user connection;
+    host = cfg.sshHost;
+    wifiHost = cfg.wifi.host;
     unit = "phone-termux-mount.service";
     systemdPackage = config.systemd.package;
   };
@@ -169,7 +183,7 @@ in
       interval = lib.mkOption {
         type = lib.types.str;
         default = "2min";
-        description = "How often to probe sshd.";
+        description = "How often to probe sshd over each transport and the mountpoint.";
       };
     };
 
@@ -186,9 +200,29 @@ in
         with `wifi.enable`, over the network as well.
 
         `direct` connects straight to the phone's sshd on its network address
-        (`wifi.host`), with no adb involvement at all: nothing to keep alive, no
-        forward to rebuild, and no TCP adb port exposed. Requires sshd to run on
-        the phone, e.g. started at boot by Termux:Boot.
+        (`wifi.host`), without keeping an adb forward alive. Requires sshd to run
+        on the phone, e.g. started at boot by Termux:Boot. With `connection =
+        "auto"` it still falls back to an adb forward when Wi-Fi is down, so the
+        mount survives a Wi-Fi drop while the cable is attached.
+      '';
+    };
+
+    connection = lib.mkOption {
+      type = lib.types.enum [
+        "auto"
+        "wifi"
+        "usb"
+      ];
+      default = "auto";
+      description = ''
+        Which route the mount and the watchdog use to reach sshd.
+
+        `auto` tries `wifi.host` first and falls back to the adb forward when the
+        phone is attached over USB, so losing Wi-Fi does not take the mount down
+        with it. `wifi` refuses the adb fallback, and `usb` only ever uses the
+        adb forward (127.0.0.1). The adb forward is established by the unit's
+        pre-start step, including for `transport = "direct"` when the Wi-Fi
+        address does not answer.
       '';
     };
 
@@ -235,8 +269,12 @@ in
         message = "services.phoneTermuxMount.wifi.host must be the phone's network address when wifi.enable is on.";
       }
       {
-        assertion = cfg.transport != "direct" || cfg.wifi.host != "";
-        message = "services.phoneTermuxMount.wifi.host must be set when transport = \"direct\".";
+        assertion = cfg.transport != "direct" || cfg.connection == "usb" || cfg.wifi.host != "";
+        message = "services.phoneTermuxMount.wifi.host must be set when transport = \"direct\" and connection is not \"usb\".";
+      }
+      {
+        assertion = cfg.connection != "wifi" || cfg.wifi.host != "";
+        message = "services.phoneTermuxMount.wifi.host must be set when connection = \"wifi\".";
       }
     ];
 
@@ -269,20 +307,18 @@ in
         User = username;
         # Always clear a stale mountpoint first, then establish the transport:
         # adb mode has a forward to create, direct mode only needs sshd to be
-        # up, and it gets started through the bridge when it is not.
+        # up, and it gets started through the bridge when it is not. A Wi-Fi-
+        # only route uses ensure-sshd even in adb mode, since no forward is
+        # needed to reach it.
         ExecStartPre = [
           prepareMountpoint
-          (if cfg.transport == "direct" then ensureSshd else linkScript)
+          (if cfg.transport == "direct" || cfg.connection == "wifi" then ensureSshd else linkScript)
         ];
-        ExecStart = lib.escapeShellArgs [
-          "${pkgs.sshfs}/bin/sshfs"
-          what
-          cfg.mountpoint
-          "-o"
-          mountOptions
-          "-f"
-        ];
-        ExecStop = "${config.security.wrapperDir}/fusermount3 -u ${cfg.mountpoint}";
+        ExecStart = mountScript;
+        # Prefixed with "-": a mount that is still busy is a degraded stop, not
+        # a failed one, so a restart keeps retrying instead of leaving the unit
+        # failed with the old mount still in place.
+        ExecStop = "-${unmount}";
         Restart = "always";
         RestartSec = "30s";
       };

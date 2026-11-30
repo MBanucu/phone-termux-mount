@@ -9,6 +9,11 @@
 # perfectly while the mountpoint is dead, which is exactly what a stale mount
 # from a previous sshfs looks like. The restart now clears that first.
 #
+# The tunnel is probed over every route the mount can use: the Wi-Fi address and
+# the adb forward. A phone with Wi-Fi off but the cable in is not a dead phone —
+# reprobing only wifi.host is what made the watchdog restart into a mount that
+# could never come up.
+#
 # Only a unit that claims to be active is restarted; a unit already failing and
 # retrying is left to its own Restart= loop, so an absent phone does not cause
 # restart storms.
@@ -21,6 +26,9 @@
   user,
   systemdPackage,
   host,
+  # Extra transport to probe when the Wi-Fi address does not answer.
+  wifiHost ? "",
+  connection ? "auto",
   port ? 8022,
   remoteUser,
   identityFile,
@@ -43,10 +51,23 @@ pkgs.writeShellScript "phone-termux-watchdog" ''
   }:$PATH
 
   mp="''${PHONE_MOUNTPOINT:-${mountpoint}}"
+  adb_host=${pkgs.lib.escapeShellArg host}
+  wifi_host=${pkgs.lib.escapeShellArg wifiHost}
+  connection=${pkgs.lib.escapeShellArg connection}
+  remote_user=${pkgs.lib.escapeShellArg remoteUser}
 
   restart() {
-    echo "$1; restarting ${unit}"
+    echo "$1"
+    echo "note: restarting ${unit} unmounts $mp; processes with their cwd under it (shells, editors, agents) are disturbed"
     ${systemctl} restart ${unit}
+  }
+
+  probe() {
+    ${ssh} -p ${toString port} \
+      -o BatchMode=yes -o ConnectTimeout=5 \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -i ${pkgs.lib.escapeShellArg (toString identityFile)} \
+      "$remote_user@$1" true 2>/dev/null
   }
 
   state=$(${systemctl} is-active ${unit} || true)
@@ -56,13 +77,27 @@ pkgs.writeShellScript "phone-termux-watchdog" ''
   fi
 
   # The tunnel first: if sshd is gone the mount check below would only hang
-  # until its timeout and report the same thing.
-  if ! ${ssh} -p ${toString port} \
-      -o BatchMode=yes -o ConnectTimeout=5 \
-      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      -i ${pkgs.lib.escapeShellArg (toString identityFile)} \
-      ${pkgs.lib.escapeShellArg "${remoteUser}@${host}"} true 2>/dev/null; then
-    restart "sshd on ${host}:${toString port} stopped answering"
+  # until its timeout and report the same thing. This tries the Wi-Fi address
+  # and the adb forward, so a USB-attached phone with Wi-Fi down counts as up.
+  tunnel=""
+  tried=""
+  if [ "$connection" != "usb" ] && [ -n "$wifi_host" ]; then
+    tried="$wifi_host:${toString port} (Wi-Fi)"
+    if probe "$wifi_host"; then
+      tunnel="$wifi_host"
+    fi
+  fi
+  if [ -z "$tunnel" ] && [ "$connection" != "wifi" ]; then
+    if [ -n "$tried" ]; then
+      tried="$tried or "
+    fi
+    tried="$tried$adb_host:${toString port} (adb forward)"
+    if probe "$adb_host"; then
+      tunnel="$adb_host"
+    fi
+  fi
+  if [ -z "$tunnel" ]; then
+    restart "no ssh transport answers: $tried"
     exit 0
   fi
 
