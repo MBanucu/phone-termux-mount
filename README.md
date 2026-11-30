@@ -2,6 +2,8 @@
 
 [![nix flake check](https://github.com/MBanucu/phone-termux-mount/actions/workflows/ci.yml/badge.svg)](https://github.com/MBanucu/phone-termux-mount/actions/workflows/ci.yml)
 
+![A host terminal: systemctl status phone-termux-mount reporting active, mount | grep sshfs showing u0_a514@<phone> mounted at /home/michi/phone-termux as fuse.sshfs, and ls of the mounted screenshot-demo directory listing alpha.txt, beta.txt and notes.md](docs/images/phone-termux-mount.png)
+
 NixOS module that mounts a Termux home directory from an adb-connected Android phone
 over sshfs, with one systemd unit that keeps the `adb forward` and Termux's `sshd`
 alive alongside the mount.
