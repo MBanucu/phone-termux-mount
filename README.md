@@ -380,3 +380,8 @@ $ PHONE_PORT=8022 PHONE_USER=u0_a514 nix run .#phone-termux-link
 
 $ nix run github:MBanucu/phone-termux-mount#phone-connect
 ```
+
+## License
+
+phone-termux-mount is licensed under **GPL-3.0-or-later**. See
+[LICENSE](LICENSE) for the full text of the GNU General Public License version 3.
