@@ -1,0 +1,21 @@
+name: ci
+
+# The module's proof is `checks.nix`, which stubs every command it can and runs
+# without a phone, FUSE or systemd. There was no workflow, so the only check in
+# the repository was never executed in CI.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  flake-check:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v30
+      - run: nix flake check -L
