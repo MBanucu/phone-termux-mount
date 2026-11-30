@@ -55,9 +55,11 @@ let
       esac
     done
     case "$host" in
-      127.0.0.1) exit "''${FAKE_SSH_ADB_RC:-''${FAKE_SSH_RC:-0}}" ;;
-      *) exit "''${FAKE_SSH_WIFI_RC:-''${FAKE_SSH_RC:-0}}" ;;
+      127.0.0.1) rc="''${FAKE_SSH_ADB_RC:-''${FAKE_SSH_RC:-0}}" ;;
+      *) rc="''${FAKE_SSH_WIFI_RC:-''${FAKE_SSH_RC:-0}}" ;;
     esac
+    echo "ssh $host" >> "''${FAKE_LOG:?}"
+    exit "$rc"
     EOF
 
     cat > $out/adb <<'EOF'
@@ -123,6 +125,18 @@ let
     remoteUser = "u0_a1";
     identityFile = "/dev/null";
     startSshd = true;
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
+  };
+
+  ensureSshdUsb = import ./lib/ensure-sshd.nix {
+    inherit pkgs;
+    host = "192.0.2.1";
+    adbHost = "127.0.0.1";
+    connection = "usb";
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    startSshd = false;
     ssh = "${stubs}/ssh";
     adb = "${stubs}/adb";
   };
@@ -236,6 +250,16 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   esac
   grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
     || fail "did not create the forward: $(cat "$FAKE_LOG")"
+
+  echo "--- ensure-sshd: startSshd=false still creates the forward ---"
+  : > "$FAKE_LOG"
+  msg=$(FAKE_SSH_ADB_RC=0 ${ensureSshdUsb} 2>&1) || {
+    fail "gave up on a usb-only route because startSshd was off: $msg"
+  }
+  grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
+    || fail "startSshd=false skipped the forward: $(cat "$FAKE_LOG")"
+  grep -qxF 'ssh 127.0.0.1' "$FAKE_LOG" \
+    || fail "did not probe the adb address: $(cat "$FAKE_LOG")"
 
   echo "--- mount: falls back to 127.0.0.1 when Wi-Fi is down ---"
   : > "$FAKE_LOG"
