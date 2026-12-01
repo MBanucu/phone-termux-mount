@@ -80,6 +80,10 @@
               *phone-termux-mount*) ;;
               *) echo "unexpected ExecStart: ${svc.serviceConfig.ExecStart}" >&2; exit 1 ;;
             esac
+            # Reading the generated pre-start forces it to build, which is what
+            # evaluates the option plumbing: a nested option passed where a
+            # scalar is expected only fails once the script is substituted.
+            grep -q '^do_discovery="1"' ${builtins.elemAt svc.serviceConfig.ExecStartPre 1}
             touch $out
           '';
       });
