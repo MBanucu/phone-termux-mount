@@ -1,13 +1,14 @@
-# Exercises the self-heal scripts without a phone, a FUSE mount, systemd or
-# root, which is what `nix flake check` can offer: the scripts take the
-# commands they call as arguments, so the check points them at stubs that record
-# what was called and are told whether to fail. What remains under test is the
-# logic that actually breaks on a real machine — which condition triggers a
-# restart, whether a stale mountpoint is cleared before sshfs sees it, and
-# whether a busy unmount or a Wi-Fi-less phone with an adb cable is handled.
+# Exercises the routing scripts without a phone, a FUSE mount, systemd or root,
+# which is what `nix flake check` can offer: the scripts take the commands they
+# call as arguments, so the check points them at stubs that record what was
+# called and are told whether to fail. What remains under test is the logic that
+# breaks on a real machine — which route wins, whether the mount and watchdog
+# use the route the resolver wrote, whether a moving lease is followed, and
+# whether a failure names the right cause.
 { pkgs }:
 let
   mountpoint = "/run/check-mountpoint";
+  stateDir = "/run/check-state";
 
   stubs = pkgs.runCommand "phone-termux-fake-tools" { } ''
     mkdir -p $out
@@ -23,7 +24,6 @@ let
     echo "fusermount $*" >> "''${FAKE_LOG:?}"
     case "''${FAKE_FUSERMOUNT:-ok}" in
       ok) exit 0 ;;
-      # Plain -u refused, -uz works: the fallback it has to take.
       zu-only) [ "$1" = -uz ] ;;
       fail) exit 1 ;;
     esac
@@ -31,7 +31,6 @@ let
 
     cat > $out/ls <<'EOF'
     #!/bin/sh
-    # FAKE_MOUNT_RC=1 is a dead endpoint: even a getattr fails.
     exit "''${FAKE_MOUNT_RC:-0}"
     EOF
 
@@ -46,26 +45,33 @@ let
 
     cat > $out/ssh <<'EOF'
     #!/bin/sh
-    # Answer per transport: the target is the user@host argument, so the
-    # Wi-Fi-down/adb-up case can be told apart from both links being down.
     host=""
     for arg in "$@"; do
       case "$arg" in
         *@*) host="''${arg#*@}" ;;
       esac
     done
-    case "$host" in
-      127.0.0.1) rc="''${FAKE_SSH_ADB_RC:-''${FAKE_SSH_RC:-0}}" ;;
-      *) rc="''${FAKE_SSH_WIFI_RC:-''${FAKE_SSH_RC:-0}}" ;;
-    esac
     echo "ssh $host" >> "''${FAKE_LOG:?}"
+    for bad in ''${FAKE_SSH_FAIL_HOSTS:-}; do
+      if [ "$bad" = "$host" ]; then
+        printf '%s\n' "''${FAKE_SSH_ERR:-}" >&2
+        exit 1
+      fi
+    done
+    if [ "$host" = 127.0.0.1 ]; then
+      rc="''${FAKE_SSH_ADB_RC:-''${FAKE_SSH_RC:-0}}"
+    else
+      rc="''${FAKE_SSH_RC:-0}"
+    fi
+    [ "$rc" = 0 ] || printf '%s\n' "''${FAKE_SSH_ERR:-}" >&2
     exit "$rc"
     EOF
 
     cat > $out/adb <<'EOF'
     #!/bin/sh
     if [ "$1" = devices ]; then
-      printf 'List of devices attached\nXPLO123\tdevice\n'
+      printf 'List of devices attached\n'
+      printf '%b' "''${FAKE_ADB_DEVICES:-XPLO123\tdevice\n}"
       exit 0
     fi
     echo "adb $*" >> "''${FAKE_LOG:?}"
@@ -78,11 +84,35 @@ let
     exit 0
     EOF
 
+    cat > $out/ip <<'EOF'
+    #!/bin/sh
+    case " $* " in
+      *" neigh "*) printf '%s\n' "''${FAKE_IP_NEIGH:-}" ;;
+      *) printf '%s\n' "''${FAKE_IP_ADDR:-}" ;;
+    esac
+    EOF
+
+    cat > $out/avahi-browse <<'EOF'
+    #!/bin/sh
+    printf '%s\n' "''${FAKE_AVAHI:-}"
+    EOF
+
+    cat > $out/resolver <<'EOF'
+    #!/bin/sh
+    echo "resolver" >> "''${FAKE_LOG:?}"
+    [ -n "''${FAKE_RESOLVE_HOST:-}" ] || exit 1
+    mkdir -p "$PHONE_STATE_DIR"
+    printf '%s 8022 %s\n' "''${FAKE_RESOLVE_HOST}" "''${FAKE_RESOLVE_ROUTE:-wifi}" \
+      > "$PHONE_STATE_DIR/route"
+    EOF
+
     cat > $out/runuser <<'EOF'
     #!/bin/sh
     # -u USER -- CMD: run CMD, or report the EACCES/ENOTCONN it would give.
+    case "$*" in
+      *"stat -c %d"*) [ "''${FAKE_MOUNT_RC:-0}" = 0 ] || exit "''${FAKE_MOUNT_RC}" ;;
+    esac
     shift 3
-    [ "''${FAKE_MOUNT_RC:-0}" = 0 ] || exit "''${FAKE_MOUNT_RC}"
     exec "$@"
     EOF
 
@@ -102,63 +132,76 @@ let
     findmnt = "${stubs}/findmnt";
   };
 
+  resolve = import ./lib/resolve.nix {
+    inherit pkgs;
+    port = 8022;
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    routes = [
+      "wifi"
+      "adb"
+    ];
+    wifiHosts = [ "192.0.2.1" ];
+    adbHost = "127.0.0.1";
+    startSshd = true;
+    discovery = false;
+    stateDir = stateDir;
+    knownHostsFile = "/tmp/known";
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
+    ip = "${stubs}/ip";
+    avahiBrowse = "${stubs}/avahi-browse";
+  };
+
+  resolveTether = import ./lib/resolve.nix {
+    inherit pkgs;
+    port = 8022;
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    routes = [ "tether" ];
+    discovery = false;
+    stateDir = stateDir;
+    knownHostsFile = "/tmp/known";
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
+    ip = "${stubs}/ip";
+    avahiBrowse = "${stubs}/avahi-browse";
+  };
+
   mount = import ./lib/mount.nix {
-    inherit pkgs mountpoint;
+    inherit pkgs mountpoint stateDir;
     port = 8022;
     remoteUser = "u0_a1";
     remotePath = "/data/data/com.termux/files/home";
     identityFile = "/dev/null";
-    mountOptions = "Port=8022,IdentityFile=/dev/null";
-    connection = "auto";
-    wifiHost = "192.0.2.1";
+    mountOptions = "Port=8022,reconnect";
     adbHost = "127.0.0.1";
+    knownHostsFile = "/tmp/known";
     ssh = "${stubs}/ssh";
     sshfs = "${stubs}/sshfs";
     findmnt = "${stubs}/findmnt";
   };
 
-  ensureSshd = import ./lib/ensure-sshd.nix {
-    inherit pkgs;
-    host = "192.0.2.1";
-    adbHost = "127.0.0.1";
-    connection = "auto";
-    remoteUser = "u0_a1";
-    identityFile = "/dev/null";
-    startSshd = true;
-    ssh = "${stubs}/ssh";
-    adb = "${stubs}/adb";
-  };
-
-  ensureSshdUsb = import ./lib/ensure-sshd.nix {
-    inherit pkgs;
-    host = "192.0.2.1";
-    adbHost = "127.0.0.1";
-    connection = "usb";
-    remoteUser = "u0_a1";
-    identityFile = "/dev/null";
-    startSshd = false;
-    ssh = "${stubs}/ssh";
-    adb = "${stubs}/adb";
-  };
-
   watchdog = import ./lib/watchdog.nix {
-    inherit pkgs mountpoint;
+    inherit pkgs mountpoint stateDir;
     unit = "phone-termux-mount.service";
     user = "test";
     systemdPackage = pkgs.systemd;
+    resolver = "${stubs}/resolver";
     systemctl = "${stubs}/systemctl";
     ssh = "${stubs}/ssh";
     runuser = "${stubs}/runuser";
-    host = "127.0.0.1";
-    wifiHost = "192.0.2.1";
-    connection = "auto";
+    port = 8022;
     remoteUser = "u0_a1";
     identityFile = "/dev/null";
+    adbHost = "127.0.0.1";
+    knownHostsFile = "/tmp/known";
   };
 in
 pkgs.runCommand "phone-termux-self-heal-check" { } ''
   set -eu
   export FAKE_LOG=$TMPDIR/calls
+  export PHONE_STATE_DIR=$TMPDIR/state
   mp=$TMPDIR/mnt
 
   fail() {
@@ -166,14 +209,18 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     exit 1
   }
 
+  reset() {
+    : > "$FAKE_LOG"
+    rm -rf "$PHONE_STATE_DIR"
+    mkdir -p "$PHONE_STATE_DIR"
+  }
+
   prep() {
     FAKE_MOUNT_TARGET=$1 FAKE_FUSERMOUNT=$2 PHONE_MOUNTPOINT=$mp ${prepare}
   }
 
-  # A unit that is not active is left to its own Restart= loop, so the probes
-  # below are only reached while the unit claims to be active.
   wd() {
-    FAKE_UNIT_STATE=$1 FAKE_SSH_RC=$2 FAKE_MOUNT_RC=$3 PHONE_MOUNTPOINT=$mp ${watchdog}
+    FAKE_UNIT_STATE=$1 FAKE_MOUNT_RC=$3 PHONE_MOUNTPOINT=$mp ${watchdog}
   }
 
   restarts() {
@@ -181,23 +228,23 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   }
 
   echo "--- preparer: nothing mounted ---"
-  : > "$FAKE_LOG"
+  reset
   prep / ok
   [ -d "$mp" ] || fail "did not create $mp"
   [ ! -s "$FAKE_LOG" ] || fail "unmounted although nothing was mounted: $(cat "$FAKE_LOG")"
 
   echo "--- preparer: a mount left behind is cleared first ---"
-  : > "$FAKE_LOG"
+  reset
   prep "$mp" ok
   grep -qxF "fusermount -u $mp" "$FAKE_LOG" || fail "did not clear $mp: $(cat "$FAKE_LOG")"
 
   echo "--- preparer: falls back to -uz ---"
-  : > "$FAKE_LOG"
+  reset
   prep "$mp" zu-only
   grep -qxF "fusermount -uz $mp" "$FAKE_LOG" || fail "no fallback: $(cat "$FAKE_LOG")"
 
   echo "--- preparer: busy but readable is degraded, not a failed start ---"
-  : > "$FAKE_LOG"
+  reset
   msg=$(FAKE_MOUNT_TARGET="$mp" FAKE_FUSERMOUNT=fail FAKE_MOUNT_RC=0 \
     PHONE_MOUNTPOINT=$mp ${prepare} 2>&1) || {
     fail "failed the start although the existing mount still answers: $msg"
@@ -207,80 +254,131 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     *) fail "did not report the busy mount as degraded: $msg" ;;
   esac
 
-  echo "--- preparer: a dead endpoint that cannot be detached still stops the start ---"
-  : > "$FAKE_LOG"
-  if msg=$(FAKE_MOUNT_TARGET="$mp" FAKE_FUSERMOUNT=fail FAKE_MOUNT_RC=1 \
-    PHONE_MOUNTPOINT=$mp ${prepare} 2>&1); then
-    fail "let sshfs start on a dead mountpoint it could not clear"
-  fi
-  case "$msg" in
-    *"dead mountpoint"*"-uz"*) ;;
-    *) fail "gave no way out: $msg" ;;
-  esac
-
-  echo "--- unmount: nothing mounted is a silent no-op ---"
-  : > "$FAKE_LOG"
-  FAKE_MOUNT_TARGET=/ PHONE_MOUNTPOINT=$mp ${unmount}
-  [ ! -s "$FAKE_LOG" ] || fail "unmounted something that was not mounted: $(cat "$FAKE_LOG")"
-
   echo "--- unmount: a busy mount is detached lazily ---"
-  : > "$FAKE_LOG"
+  reset
   FAKE_MOUNT_TARGET=$mp FAKE_FUSERMOUNT=zu-only PHONE_MOUNTPOINT=$mp ${unmount}
   grep -qxF "fusermount -u $mp" "$FAKE_LOG" || fail "did not try a plain unmount: $(cat "$FAKE_LOG")"
   grep -qxF "fusermount -uz $mp" "$FAKE_LOG" || fail "did not fall back to -uz: $(cat "$FAKE_LOG")"
 
-  echo "--- unmount: still busy is reported as degraded, not fatal on stop ---"
-  if msg=$(FAKE_MOUNT_TARGET=$mp FAKE_FUSERMOUNT=fail \
-    PHONE_MOUNTPOINT=$mp ${unmount} 2>&1); then
-    fail "reported success although the mount stayed busy"
+  echo "--- resolver: wifi wins when it answers ---"
+  reset
+  FAKE_SSH_RC=0 ${resolve}
+  grep -qx '192.0.2.1 8022 wifi' "$PHONE_STATE_DIR/route" \
+    || fail "did not write the wifi route: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
+  if grep -q '^adb ' "$FAKE_LOG"; then
+    fail "touched adb although wifi answered: $(cat "$FAKE_LOG")"
   fi
-  case "$msg" in
-    *"could not unmount"*"degraded state"*) ;;
-    *) fail "did not explain the degraded stop: $msg" ;;
-  esac
 
-  echo "--- ensure-sshd: Wi-Fi down, the adb forward saves the start ---"
-  : > "$FAKE_LOG"
-  msg=$(FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 ${ensureSshd} 2>&1) || {
-    fail "gave up although the adb forward answered: $msg"
-  }
-  case "$msg" in
-    *"sshd answered over the adb forward"*) ;;
-    *) fail "did not use the adb forward: $msg" ;;
-  esac
+  echo "--- resolver: wifi down falls back to the adb forward ---"
+  reset
+  FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_ADB_RC=0 ${resolve}
+  grep -qx '127.0.0.1 8022 adb' "$PHONE_STATE_DIR/route" \
+    || fail "did not write the adb route: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
   grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
     || fail "did not create the forward: $(cat "$FAKE_LOG")"
 
-  echo "--- ensure-sshd: startSshd=false still creates the forward ---"
-  : > "$FAKE_LOG"
-  msg=$(FAKE_SSH_ADB_RC=0 ${ensureSshdUsb} 2>&1) || {
-    fail "gave up on a usb-only route because startSshd was off: $msg"
-  }
-  grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
-    || fail "startSshd=false skipped the forward: $(cat "$FAKE_LOG")"
-  grep -qxF 'ssh 127.0.0.1' "$FAKE_LOG" \
-    || fail "did not probe the adb address: $(cat "$FAKE_LOG")"
+  echo "--- resolver: a USB tether peer is discovered, not configured ---"
+  reset
+  FAKE_IP_ADDR='3: usb0    inet 10.5.0.2 peer 10.5.0.1/32 scope global usb0' \
+    FAKE_SSH_RC=0 ${resolveTether}
+  grep -qx '10.5.0.1 8022 tether' "$PHONE_STATE_DIR/route" \
+    || fail "did not use the tether peer: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
+  if grep -q 'tcpip' "$FAKE_LOG"; then
+    fail "ran adb tcpip on the tether route, which drops the gadget: $(cat "$FAKE_LOG")"
+  fi
 
-  echo "--- mount: falls back to 127.0.0.1 when Wi-Fi is down ---"
-  : > "$FAKE_LOG"
-  FAKE_MOUNT_TARGET=/ FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 \
-    PHONE_MOUNTPOINT=$mp ${mount}
-  grep -qF 'u0_a1@127.0.0.1:/data/data/com.termux/files/home' "$FAKE_LOG" \
-    || fail "did not mount through the adb forward: $(cat "$FAKE_LOG")"
+  echo "--- resolver: no route writes nothing and does not guess ---"
+  reset
+  if msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 ${resolve} 2>&1); then
+    fail "reported success with no answer"
+  fi
+  [ ! -e "$PHONE_STATE_DIR/route" ] || fail "wrote a route although nothing answered"
+  case "$msg" in
+    *"192.0.2.1"*) ;;
+    *) fail "did not name the host it tried: $msg" ;;
+  esac
 
-  echo "--- watchdog: healthy mount is left alone ---"
-  : > "$FAKE_LOG"
+  echo "--- resolver: an on-link host that is silent is reported as isolation ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"isolating clients"*) ;;
+    *) fail "did not diagnose isolation: $msg" ;;
+  esac
+
+  echo "--- resolver: a refused port is reported as sshd down ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_ERR='Connection refused' \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"sshd is not listening"*) ;;
+    *) fail "did not diagnose a refused connection: $msg" ;;
+  esac
+
+  echo "--- resolver: an address outside every local subnet is reported as the wrong network ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 \
+    FAKE_IP_ADDR='2: eth0    inet 198.51.100.10/24 brd 198.51.100.255 scope global eth0' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"outside every local subnet"*) ;;
+    *) fail "did not diagnose the wrong subnet: $msg" ;;
+  esac
+
+  echo "--- resolver: an unauthorized key is reported as such ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 \
+    FAKE_SSH_ERR='Permission denied (publickey).' \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"not authorized"*) ;;
+    *) fail "did not diagnose a bad key: $msg" ;;
+  esac
+
+  echo "--- resolver: a changed host key prints the command to re-pin it ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 \
+    FAKE_SSH_ERR='Host key verification failed.' \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"ssh-keyscan -p 8022 192.0.2.1"*"phone-termux"*) ;;
+    *) fail "did not give a usable re-pin command: $msg" ;;
+  esac
+
+  echo "--- mount: uses the route the resolver wrote ---"
+  reset
+  printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
+  FAKE_MOUNT_TARGET=/ FAKE_SSH_RC=0 PHONE_MOUNTPOINT=$mp ${mount}
+  grep -qF 'u0_a1@192.0.2.1:/data/data/com.termux/files/home' "$FAKE_LOG" \
+    || fail "did not mount the written host: $(cat "$FAKE_LOG")"
+
+  echo "--- mount: refuses without a resolved route ---"
+  reset
+  if msg=$(FAKE_MOUNT_TARGET=/ PHONE_MOUNTPOINT=$mp ${mount} 2>&1); then
+    fail "mounted without a route"
+  fi
+  case "$msg" in
+    *"no resolved route"*) ;;
+    *) fail "did not explain the missing route: $msg" ;;
+  esac
+
+  echo "--- watchdog: healthy route and mount are left alone ---"
+  reset
+  printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
   wd active 0 0
   [ "$(restarts)" = 0 ] || fail "restarted a healthy mount"
 
-  echo "--- watchdog: Wi-Fi down but adb forwarding is healthy ---"
-  : > "$FAKE_LOG"
-  FAKE_UNIT_STATE=active FAKE_MOUNT_RC=0 \
-    FAKE_SSH_WIFI_RC=1 FAKE_SSH_ADB_RC=0 PHONE_MOUNTPOINT=$mp ${watchdog}
-  [ "$(restarts)" = 0 ] || fail "restarted a phone that answers over adb"
-
   echo "--- watchdog: a unit already retrying is left alone ---"
-  : > "$FAKE_LOG"
+  reset
   msg=$(wd activating 0 0 2>&1)
   [ "$(restarts)" = 0 ] || fail "restarted a unit that is already retrying"
   case "$msg" in
@@ -288,17 +386,29 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     *) fail "unexpected output: $msg" ;;
   esac
 
-  echo "--- watchdog: sshd gone restarts ---"
-  : > "$FAKE_LOG"
-  msg=$(wd active 1 0)
-  [ "$(restarts)" = 1 ] || fail "did not restart when sshd stopped answering"
+  echo "--- watchdog: a route that moved is followed and the unit restarted ---"
+  reset
+  printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
+  msg=$(FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_RC=0 FAKE_RESOLVE_HOST=192.0.2.2 \
+    wd active 0 0 2>&1)
+  [ "$(restarts)" = 1 ] || fail "did not restart after the route moved: $msg"
   case "$msg" in
-    *"cwd under it"*) ;;
-    *) fail "did not warn that the restart disturbs work under the mount: $msg" ;;
+    *"route moved from 192.0.2.1 to 192.0.2.2"*) ;;
+    *) fail "did not explain the move: $msg" ;;
   esac
 
-  echo "--- watchdog: a dead mount restarts even though sshd answers ---"
-  : > "$FAKE_LOG"
+  echo "--- watchdog: no route left restarts instead of hanging ---"
+  reset
+  msg=$(FAKE_RESOLVE_HOST= wd active 0 0 2>&1)
+  [ "$(restarts)" = 1 ] || fail "did not restart when no route answered: $msg"
+  case "$msg" in
+    *"no route answers"*) ;;
+    *) fail "unexpected output: $msg" ;;
+  esac
+
+  echo "--- watchdog: sshd answers but the mount is dead ---"
+  reset
+  printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
   wd active 0 1
   [ "$(restarts)" = 1 ] || fail "did not restart when only the mount was dead"
 

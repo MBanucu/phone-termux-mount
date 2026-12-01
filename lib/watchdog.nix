@@ -2,17 +2,10 @@
 # so the unit stays "active" with a dead mount. This probe notices that and
 # restarts the unit, which re-runs its own checks and resyncs the mount.
 #
-# Two things can be dead while the unit claims to be active: the tunnel (sshd
-# stopped answering) and the mount itself (sshfs died, or the kernel dropped the
-# FUSE connection, leaving a "Transport endpoint is not connected" endpoint).
-# The second case is why probing only sshd is not enough — sshd can answer
-# perfectly while the mountpoint is dead, which is exactly what a stale mount
-# from a previous sshfs looks like. The restart now clears that first.
-#
-# The tunnel is probed over every route the mount can use: the Wi-Fi address and
-# the adb forward. A phone with Wi-Fi off but the cable in is not a dead phone —
-# reprobing only wifi.host is what made the watchdog restart into a mount that
-# could never come up.
+# It probes the route the resolver chose (the same file mount.nix reads). When
+# that route stops answering it re-runs the resolver once, so a phone that moved
+# to a new lease or a new link is followed instead of only being restarted into
+# the same dead address.
 #
 # Only a unit that claims to be active is restarted; a unit already failing and
 # retrying is left to its own Restart= loop, so an absent phone does not cause
@@ -25,13 +18,16 @@
   # root, so the mountpoint has to be probed as this user.
   user,
   systemdPackage,
-  host,
-  # Extra transport to probe when the Wi-Fi address does not answer.
-  wifiHost ? "",
-  connection ? "auto",
+  # The same resolver ExecStartPre runs; the watchdog re-runs it as `user` so
+  # the route file stays writable by the mount.
+  resolver,
   port ? 8022,
   remoteUser,
   identityFile,
+  adbHost ? "127.0.0.1",
+  stateDir ? "/run/phone-termux",
+  knownHostsFile ? "",
+  hostKeyChecking ? "accept-new",
   # Only replaced to exercise this without systemd or a phone; see checks.nix.
   systemctl ? "${systemdPackage}/bin/systemctl",
   ssh ? "${pkgs.openssh}/bin/ssh",
@@ -51,10 +47,19 @@ pkgs.writeShellScript "phone-termux-watchdog" ''
   }:$PATH
 
   mp="''${PHONE_MOUNTPOINT:-${mountpoint}}"
-  adb_host=${pkgs.lib.escapeShellArg host}
-  wifi_host=${pkgs.lib.escapeShellArg wifiHost}
-  connection=${pkgs.lib.escapeShellArg connection}
+  state_dir="''${PHONE_STATE_DIR:-${stateDir}}"
+  route_file="$state_dir/route"
   remote_user=${pkgs.lib.escapeShellArg remoteUser}
+  adb_host=${pkgs.lib.escapeShellArg adbHost}
+  known="''${PHONE_KNOWN_HOSTS:-${knownHostsFile}}"
+  hkc="''${PHONE_HOST_KEY_CHECKING:-${hostKeyChecking}}"
+  case "$hkc" in
+    strict) hkc=yes ;;
+    off) hkc=no ;;
+    accept-new | yes | no | ask) ;;
+    *) hkc=accept-new ;;
+  esac
+  key=${pkgs.lib.escapeShellArg (toString identityFile)}
 
   restart() {
     echo "$1"
@@ -62,12 +67,24 @@ pkgs.writeShellScript "phone-termux-watchdog" ''
     ${systemctl} restart ${unit}
   }
 
+  host=""
+  rport=${toString port}
+  route=""
+  if [ -r "$route_file" ]; then
+    read -r host rport route <"$route_file"
+  fi
+
   probe() {
-    ${ssh} -p ${toString port} \
-      -o BatchMode=yes -o ConnectTimeout=5 \
-      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      -i ${pkgs.lib.escapeShellArg (toString identityFile)} \
-      "$remote_user@$1" true 2>/dev/null
+    if [ "$host" = "$adb_host" ]; then
+      ${ssh} -p "$rport" -o BatchMode=yes -o ConnectTimeout=5 \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -i "$key" "$remote_user@$host" true 2>/dev/null
+    else
+      ${ssh} -p "$rport" -o BatchMode=yes -o ConnectTimeout=5 \
+        -o HostKeyAlias=phone-termux -o UserKnownHostsFile="$known" \
+        -o StrictHostKeyChecking="$hkc" \
+        -i "$key" "$remote_user@$host" true 2>/dev/null
+    fi
   }
 
   state=$(${systemctl} is-active ${unit} || true)
@@ -76,29 +93,40 @@ pkgs.writeShellScript "phone-termux-watchdog" ''
     exit 0
   fi
 
-  # The tunnel first: if sshd is gone the mount check below would only hang
-  # until its timeout and report the same thing. This tries the Wi-Fi address
-  # and the adb forward, so a USB-attached phone with Wi-Fi down counts as up.
-  tunnel=""
-  tried=""
-  if [ "$connection" != "usb" ] && [ -n "$wifi_host" ]; then
-    tried="$wifi_host:${toString port} (Wi-Fi)"
-    if probe "$wifi_host"; then
-      tunnel="$wifi_host"
+  resolve_as_user() {
+    ${runuser} -u ${pkgs.lib.escapeShellArg user} -- ${resolver}
+  }
+
+  if [ -z "$host" ]; then
+    echo "no resolved route yet; asking the resolver"
+    if ! resolve_as_user; then
+      restart "no route answers"
+      exit 0
     fi
+    read -r host rport route <"$route_file"
   fi
-  if [ -z "$tunnel" ] && [ "$connection" != "wifi" ]; then
-    if [ -n "$tried" ]; then
-      tried="$tried or "
+
+  if ! probe; then
+    echo "route $route via $host:$rport stopped answering; re-resolving"
+    if ! resolve_as_user; then
+      restart "no route answers: $route via $host:$rport"
+      exit 0
     fi
-    tried="$tried$adb_host:${toString port} (adb forward)"
-    if probe "$adb_host"; then
-      tunnel="$adb_host"
+    newhost=""
+    newport=""
+    newroute=""
+    read -r newhost newport newroute <"$route_file"
+    if [ "$newhost" != "$host" ]; then
+      restart "route moved from $host to $newhost ($newroute)"
+      exit 0
     fi
-  fi
-  if [ -z "$tunnel" ]; then
-    restart "no ssh transport answers: $tried"
-    exit 0
+    host="$newhost"
+    rport="$newport"
+    route="$newroute"
+    if ! probe; then
+      restart "route $route via $host:$rport stopped answering"
+      exit 0
+    fi
   fi
 
   # sshd answers, so the tunnel is fine — but the mount can still be dead. A

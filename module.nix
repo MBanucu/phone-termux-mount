@@ -1,13 +1,18 @@
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.phoneTermuxMount;
 
   username = cfg.user;
 
-  # No uid=/gid= here on purpose: NixOS assigns normal-user ids at activation,
-  # so config.users.users.<name>.uid may be null at eval time. Running sshfs as
-  # the user gets correct ownership from idmap=user without needing the number.
+  # Transport-independent sshfs options. Host-key options are added at runtime
+  # by mount.nix: the adb forward is loopback over a cable, the network routes
+  # are not, and a lease change must not invalidate a pinned key.
   mountOptions = lib.concatStringsSep "," (
     [
       "reconnect"
@@ -19,59 +24,67 @@ let
       "IdentityFile=${cfg.identityFile}"
       "IdentitiesOnly=yes"
       "Compression=no"
-      # Over the adb forward this checks nothing but that 127.0.0.1 is
-      # 127.0.0.1; in direct mode the phone's key is not managed by this
-      # module, so the same setting applies. Pin a known_hosts file via
-      # extraOptions if you want verification.
-      "StrictHostKeyChecking=no"
-      "UserKnownHostsFile=/dev/null"
     ]
     ++ cfg.extraOptions
   );
 
-  wifiSerial = if cfg.wifi.enable then "${cfg.wifi.host}:${toString cfg.wifi.port}" else null;
+  wifiHosts = lib.filter (host: host != "") ([ cfg.wifi.host ] ++ cfg.wifi.hosts);
 
-  # Only built when Wi-Fi is on, so wifi.host stays unevaluated otherwise.
-  connectScript =
-    if cfg.wifi.enable then
-      import ./lib/connect.nix {
-        inherit pkgs;
-        inherit (cfg.wifi) host port;
-        bootstrapUsb = cfg.wifi.bootstrapUsb;
-      }
-    else
-      null;
-
-  linkScript = import ./lib/ensure-link.nix {
-    inherit pkgs;
-    inherit (cfg) port remoteUser identityFile startSshd;
-    host = cfg.sshHost;
-    inherit wifiSerial connectScript;
-  };
-
-  # Where ssh actually lives, which is what the probe has to test. `auto`
-  # prefers the Wi-Fi address when one is configured and keeps the adb forward
-  # as the fallback, so a phone with Wi-Fi off but the cable in still mounts.
-  primaryHost =
+  # `routes` wins. Without it, the old options keep their old meaning:
+  # connection pins one route, and a plain adb setup does not start scanning
+  # the Wi-Fi link unless it asked for Wi-Fi.
+  defaultRoutes =
     if cfg.connection == "usb" then
-      cfg.sshHost
-    else if cfg.wifi.host != "" then
-      cfg.wifi.host
+      [ "adb" ]
+    else if cfg.connection == "wifi" then
+      [ "wifi" ]
+    else if cfg.transport == "direct" then
+      [
+        "wifi"
+        "tether"
+      ]
+    else if cfg.wifi.enable then
+      [
+        "wifi"
+        "tether"
+        "adb"
+      ]
     else
-      cfg.sshHost;
+      [ "adb" ];
 
-  ensureSshd = import ./lib/ensure-sshd.nix {
+  routes = if cfg.routes != null then cfg.routes else defaultRoutes;
+
+  resolveScript = import ./lib/resolve.nix {
     inherit pkgs;
-    inherit (cfg) port remoteUser identityFile startSshd connection;
-    host = primaryHost;
+    inherit (cfg)
+      port
+      remoteUser
+      identityFile
+      startSshd
+      stateDir
+      knownHostsFile
+      hostKeyChecking
+      discovery
+      discoveryWorkers
+      ;
+    routes = routes;
+    wifiHosts = wifiHosts;
     adbHost = cfg.sshHost;
   };
 
   mountScript = import ./lib/mount.nix {
     inherit pkgs;
-    inherit (cfg) port remoteUser remotePath mountpoint identityFile connection;
-    mountOptions = lib.concatStringsSep "," mountOptions;
-    wifiHost = cfg.wifi.host;
+    inherit (cfg)
+      port
+      remoteUser
+      remotePath
+      mountpoint
+      identityFile
+      stateDir
+      knownHostsFile
+      hostKeyChecking
+      ;
+    inherit mountOptions;
     adbHost = cfg.sshHost;
   };
 
@@ -92,9 +105,18 @@ let
 
   watchdog = import ./lib/watchdog.nix {
     inherit pkgs;
-    inherit (cfg) port remoteUser identityFile mountpoint user connection;
-    host = cfg.sshHost;
-    wifiHost = cfg.wifi.host;
+    inherit (cfg)
+      port
+      remoteUser
+      identityFile
+      mountpoint
+      user
+      stateDir
+      knownHostsFile
+      hostKeyChecking
+      ;
+    adbHost = cfg.sshHost;
+    resolver = resolveScript;
     unit = "phone-termux-mount.service";
     systemdPackage = config.systemd.package;
   };
@@ -102,12 +124,12 @@ in
 {
   options.services.phoneTermuxMount = {
     enable = lib.mkEnableOption ''
-      mounting a Termux home directory from an adb-connected Android phone over sshfs,
-      with the adb forward and sshd kept alive by systemd'';
+      mounting a Termux home directory from an Android phone over sshfs,
+      with the route and sshd kept alive by systemd'';
 
     user = lib.mkOption {
       type = lib.types.str;
-      description = "Local account that owns the mount and runs both sshfs and the adb forward.";
+      description = "Local account that owns the mount and runs both sshfs and the route resolver.";
       example = "michi";
     };
 
@@ -157,8 +179,9 @@ in
       type = lib.types.bool;
       default = true;
       description = ''
-        If sshd does not answer, ask the `com.termux.adbbridge` helper app to start
-        it, instead of failing immediately. Set to false if that app is not installed.
+        If sshd does not answer over adb, ask the `com.termux.adbbridge` helper
+        app to start it, instead of failing immediately. Set to false if that
+        app is not installed.
       '';
     };
 
@@ -169,42 +192,32 @@ in
       example = [ "cache=yes" ];
     };
 
-    watchdog = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Periodically check that the phone's sshd answers and that the mountpoint
-          itself is readable, and restart the mount when either fails, instead of
-          leaving a dead sshfs mount behind.
-        '';
-      };
-
-      interval = lib.mkOption {
-        type = lib.types.str;
-        default = "2min";
-        description = "How often to probe sshd over each transport and the mountpoint.";
-      };
-    };
-
-    transport = lib.mkOption {
-      type = lib.types.enum [
-        "adb"
-        "direct"
-      ];
-      default = "adb";
+    routes = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.listOf (
+          lib.types.enum [
+            "wifi"
+            "tether"
+            "adb"
+          ]
+        )
+      );
+      default = null;
       description = ''
-        How sshfs reaches the phone.
+        Routes to try, in order, until one answers SSH as `remoteUser` with
+        `identityFile`.
 
-        `adb` goes through an adb forward on 127.0.0.1, so it works over USB and,
-        with `wifi.enable`, over the network as well.
+        `wifi` is the phone's address on a LAN (configured or discovered),
+        `tether` is the peer address of a USB-tethering interface, `adb` is the
+        `adb forward` on `sshHost`.
 
-        `direct` connects straight to the phone's sshd on its network address
-        (`wifi.host`), without keeping an adb forward alive. Requires sshd to run
-        on the phone, e.g. started at boot by Termux:Boot. With `connection =
-        "auto"` it still falls back to an adb forward when Wi-Fi is down, so the
-        mount survives a Wi-Fi drop while the cable is attached.
+        When null, the route list is derived from the older `connection`,
+        `transport` and `wifi.enable` options.
       '';
+      example = [
+        "wifi"
+        "tether"
+      ];
     };
 
     connection = lib.mkOption {
@@ -215,38 +228,128 @@ in
       ];
       default = "auto";
       description = ''
-        Which route the mount and the watchdog use to reach sshd.
-
-        `auto` tries `wifi.host` first and falls back to the adb forward when the
-        phone is attached over USB, so losing Wi-Fi does not take the mount down
-        with it. `wifi` refuses the adb fallback, and `usb` only ever uses the
-        adb forward (127.0.0.1). The adb forward is established by the unit's
-        pre-start step, including for `transport = "direct"` when the Wi-Fi
-        address does not answer.
+        Deprecated: use `routes`. Pins one route: `usb` is only the adb
+        forward, `wifi` only the LAN, `auto` follows `transport`.
       '';
     };
 
+    transport = lib.mkOption {
+      type = lib.types.enum [
+        "adb"
+        "direct"
+      ];
+      default = "adb";
+      description = ''
+        Deprecated: use `routes`. `direct` means the default route list does not
+        use an adb forward; `adb` keeps the forward available.
+      '';
+    };
+
+    stateDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/phone-termux";
+      description = "Where the resolver writes the chosen route and its diagnostics.";
+    };
+
+    knownHostsFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/home/${cfg.user}/.ssh/known_hosts_phone";
+      description = ''
+        known_hosts used for the network routes. Entries are keyed by
+        `HostKeyAlias=phone-termux`, not by address, so a DHCP lease change does
+        not invalidate them. The adb loopback route does not verify the host key.
+      '';
+    };
+
+    hostKeyChecking = lib.mkOption {
+      type = lib.types.enum [
+        "accept-new"
+        "strict"
+        "off"
+      ];
+      default = "accept-new";
+      description = ''
+        OpenSSH StrictHostKeyChecking for the `wifi` and `tether` routes.
+        `accept-new` pins the key on first use and fails on a later change;
+        `strict` requires the key to be pinned in advance; `off` disables
+        verification (not recommended on a shared network).
+      '';
+    };
+
+    discovery = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          When no configured Wi-Fi address answers, look for the phone on the
+          link: the neighbour table first, then a bounded /24 scan for the SSH
+          port. Only a host that answers SSH with the mount's key is accepted.
+        '';
+      };
+
+      workers = lib.mkOption {
+        type = lib.types.int;
+        default = 32;
+        description = "Parallel connections during the discovery scan.";
+      };
+    };
+
+    watchdog = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Periodically check that the resolved route still answers and that the
+          mountpoint itself is readable, and restart the mount when either fails.
+        '';
+      };
+
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "2min";
+        description = "How often to probe the route and the mountpoint.";
+      };
+    };
+
     wifi = {
-      enable = lib.mkEnableOption ''
-        using adb over Wi-Fi instead of the USB cable: the transport is brought up
-        before mounting and preferred over USB when it is available'';
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Deprecated: add `wifi` to `routes` instead. Kept so an old
+          configuration that enabled adb over Wi-Fi still gets a Wi-Fi route.
+        '';
+      };
 
       host = lib.mkOption {
         type = lib.types.str;
         default = "";
         description = ''
-          The phone's address on the network, as seen from this machine — the
-          hotspot address when it shares one, e.g. 10.223.158.226.
+          One address of the phone on the network, as seen from this machine.
+          A single-element alias of the first `wifi.hosts` entry.
         '';
-        example = "10.223.158.226";
+        example = "192.168.1.23";
+      };
+
+      hosts = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = ''
+          Candidate addresses of the phone on the network, tried in order before
+          discovery. Use this when a DHCP reservation is not available.
+        '';
+        example = [
+          "192.168.1.23"
+          "192.168.1.24"
+        ];
       };
 
       port = lib.mkOption {
         type = lib.types.port;
         default = 5555;
         description = ''
-          Port adbd listens on in TCP mode. Classic `adb tcpip` mode, not the
-          randomised port of Android's Wireless-debugging toggle.
+          Port adbd listens on in TCP mode, used by the `phone-connect` helper.
+          Not used by the sshfs routes.
         '';
       };
 
@@ -255,8 +358,8 @@ in
         default = true;
         description = ''
           If nothing listens on the TCP port yet but the phone is on USB, run
-          `adb tcpip` to switch adbd into TCP mode. adbd returns to USB-only after
-          the phone reboots.
+          `adb tcpip` to switch adbd into TCP mode. adbd returns to USB-only
+          after a reboot. Never used by the `tether` route.
         '';
       };
     };
@@ -265,16 +368,12 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.wifi.enable -> cfg.wifi.host != "";
-        message = "services.phoneTermuxMount.wifi.host must be the phone's network address when wifi.enable is on.";
+        assertion = routes != [ ];
+        message = "services.phoneTermuxMount.routes must name at least one route.";
       }
       {
-        assertion = cfg.transport != "direct" || cfg.connection == "usb" || cfg.wifi.host != "";
-        message = "services.phoneTermuxMount.wifi.host must be set when transport = \"direct\" and connection is not \"usb\".";
-      }
-      {
-        assertion = cfg.connection != "wifi" || cfg.wifi.host != "";
-        message = "services.phoneTermuxMount.wifi.host must be set when connection = \"wifi\".";
+        assertion = !(builtins.elem "wifi" routes) || wifiHosts != [ ] || cfg.discovery.enable;
+        message = "The wifi route needs services.phoneTermuxMount.wifi.hosts (or wifi.host), or discovery.enable = true.";
       }
     ];
 
@@ -288,31 +387,22 @@ in
 
     systemd.tmpfiles.rules = [
       "d ${cfg.mountpoint} 0755 ${username} - -"
+      "d ${cfg.stateDir} 0755 ${username} - -"
     ];
 
-    # One unit, run as the user: the pre-start step establishes the adb forward
-    # (using the user's adb server, so no root adb race for the USB device), then
-    # sshfs mounts. Because the pre-start runs on every restart, a replugged or
-    # rebooted phone heals without manual action.
+    # One unit, run as the user: the pre-start clears a stale mountpoint, then
+    # resolves a route, then sshfs mounts. The resolver runs on every restart,
+    # so a replugged or rebooted phone heals without manual action.
     systemd.services.phone-termux-mount = {
-      description =
-        if cfg.transport == "direct" then
-          "Termux home from the phone (sshfs over Wi-Fi)"
-        else
-          "Termux home from the phone (sshfs over adb)";
+      description = "Termux home from the phone (sshfs over ${lib.concatStringsSep "/" routes})";
       wantedBy = [ "multi-user.target" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
         Type = "simple";
         User = username;
-        # Always clear a stale mountpoint first, then establish the transport:
-        # adb mode has a forward to create, direct mode only needs sshd to be
-        # up, and it gets started through the bridge when it is not. A Wi-Fi-
-        # only route uses ensure-sshd even in adb mode, since no forward is
-        # needed to reach it.
         ExecStartPre = [
           prepareMountpoint
-          (if cfg.transport == "direct" || cfg.connection == "wifi" then ensureSshd else linkScript)
+          resolveScript
         ];
         ExecStart = mountScript;
         # Prefixed with "-": a mount that is still busy is a degraded stop, not
@@ -325,9 +415,9 @@ in
     };
 
     # sshfs stays alive when the remote sshd disappears, so the mount can look
-    # healthy while being dead. Probe it and resync when it stops answering.
+    # healthy while being dead. Probe the resolved route and the mountpoint.
     systemd.services.phone-termux-mount-watchdog = lib.mkIf cfg.watchdog.enable {
-      description = "Restart the Termux mount if sshd stops answering";
+      description = "Restart the Termux mount when its route stops answering";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = watchdog;

@@ -20,7 +20,11 @@
       #   nix run .#phone-termux-link
       # Override with PHONE_PORT / PHONE_HOST / PHONE_USER / PHONE_KEY.
       packages = forAllSystems (pkgs: {
-        phone-termux-link = import ./lib/ensure-link.nix { inherit pkgs; };
+        phone-termux-link = import ./lib/resolve.nix { inherit pkgs; };
+        phone-termux-resolve = import ./lib/resolve.nix { inherit pkgs; };
+        # The same resolver, named for the job it does by hand: probe every
+        # configured route and print why none of them answered.
+        phone-termux-probe = import ./lib/resolve.nix { inherit pkgs; };
         # Establishes the Wi-Fi transport on its own:
         #   PHONE_HOST=10.223.158.226 nix run .#phone-connect
         phone-connect = import ./lib/connect.nix { inherit pkgs; };
@@ -40,6 +44,44 @@
       # phone, FUSE mount, systemd or root: nix flake check
       checks = forAllSystems (pkgs: {
         self-heal = import ./checks.nix { inherit pkgs; };
+
+        # The module still evaluates, derives the route list from the old
+        # options, and gives the unit one pre-start per responsibility.
+        module =
+          let
+            eval = import (pkgs.path + "/nixos/lib/eval-config.nix") {
+              system = pkgs.stdenv.hostPlatform.system;
+              modules = [
+                ./module.nix
+                {
+                  services.phoneTermuxMount = {
+                    enable = true;
+                    user = "tester";
+                    remoteUser = "u0_a1";
+                    routes = [
+                      "wifi"
+                      "tether"
+                      "adb"
+                    ];
+                    wifi.hosts = [ "192.0.2.1" ];
+                    stateDir = "/run/phone-termux";
+                  };
+                }
+              ];
+            };
+            svc = eval.config.systemd.services.phone-termux-mount;
+            opts = eval.config.services.phoneTermuxMount;
+          in
+          pkgs.runCommand "phone-termux-module-check" { } ''
+            test "${svc.description}" = "Termux home from the phone (sshfs over wifi/tether/adb)"
+            test "${toString (builtins.length svc.serviceConfig.ExecStartPre)}" = "2"
+            test "${opts.mountpoint}" = "/home/tester/phone-termux"
+            case "${svc.serviceConfig.ExecStart}" in
+              *phone-termux-mount*) ;;
+              *) echo "unexpected ExecStart: ${svc.serviceConfig.ExecStart}" >&2; exit 1 ;;
+            esac
+            touch $out
+          '';
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
