@@ -12,6 +12,31 @@ Entries describe what was wrong and what it is now, not a diff summary. Until
 
 Nothing yet.
 
+## [0.2.0] - 2026-12-01
+
+### Added
+
+- `version` is an output of the flake, read from `version` at the repository
+  root, and a check fails when `CHANGELOG.md` announces another number.
+- Discovery follows the machine's LAN link instead of only an interface named
+  `wl*`: Wi-Fi first, then Ethernet, so a wired laptop finds a phone whose
+  lease moved, and `phone-connect` scans the link it is actually on.
+
+### Fixed
+
+- The diagnosis read only the last probe's stderr, so a phone that refused on
+  Wi-Fi (`sshd` stopped) was reported as an adb timeout, and the re-pin command
+  named the first host tried instead of the one whose key changed. Every
+  probe's answer is now kept per host and the messages describe all of them.
+- A host that answered SSH was still described as silent or isolated. A refused
+  port, an unauthorized key and a changed host key are proof that something
+  answered, so those lines no longer contradict the cause, and `No route to
+  host` gets a line of its own.
+- `subnet_of()` assumed a `/24`, so on a `/16`, `/23` or `/30` LAN an on-link
+  address was reported as "outside every local subnet" and pointed at the wrong
+  fix. Any prefix length is compared now, and a LAN wider than `/24` gets the
+  bounded local `/24` scan instead of no discovery at all.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
@@ -74,5 +99,6 @@ Nothing yet.
   on `/dev/null`-grade trust. The loopback adb route keeps verification off
   because its transport is the cable.
 
-[Unreleased]: https://github.com/MBanucu/phone-termux-mount/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/MBanucu/phone-termux-mount/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/MBanucu/phone-termux-mount/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MBanucu/phone-termux-mount/releases/tag/v0.1.0

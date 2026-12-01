@@ -171,7 +171,10 @@ that file rather than deciding again.
 - **`wifi`** — the phone's LAN address. Configured addresses (`wifi.hosts` /
   `wifi.host`) are tried first, then neighbours from `ip neigh`, then hosts advertising
   `_ssh._tcp` or `_adb-tls-connect._tcp`, then a bounded `/24` scan of the interface for
-  port 8022. The scan is capped in parallelism, per-connection timeout and total runtime.
+  port 8022. The interface is this machine's LAN link, preferring Wi-Fi over Ethernet, so
+  a wired laptop discovers the phone too; on a LAN wider than `/24` the scan walks only
+  the local `/24`. The scan is capped in parallelism, per-connection timeout and total
+  runtime.
 - **`tether`** — the peer address of a point-to-point USB-tethering interface. It is
   discovered from `ip -4 addr`, so a subnet change on every connect is expected. No adb,
   no `adb tcpip`, and the phone's Wi-Fi may be off.
@@ -284,6 +287,11 @@ isolation**:
 `No route to host` (`EHOSTUNREACH`) is not a dead sshd — it means ARP never resolved, so
 the phone is not on this L2 or the router is isolating it. A dead sshd is
 `Connection refused`; a silent drop is `Connection timed out`.
+
+The diagnosis is built from every route that was tried, not just the last one, so a
+phone that refused on Wi-Fi is still named when the adb forward times out afterwards.
+The last SSH error of each attempt is kept in `/run/phone-termux/last-error` (the last
+try) and `/run/phone-termux/last-errors` (all of them, under a `### host` header).
 
 **The phone moved (new router, new SSID, a lease change).** No rebuild: the resolver
 reads `wifi.hosts`, the neighbour table, mDNS and a bounded scan, then writes the new
@@ -424,6 +432,7 @@ check also evaluates the options and the generated unit:
 ```console
 $ nix build -L .#checks.x86_64-linux.self-heal
 $ nix build -L .#checks.x86_64-linux.module
+$ nix eval .#version               # e.g. "0.2.0", the same number CHANGELOG.md announces
 ```
 
 ## Standalone helper
