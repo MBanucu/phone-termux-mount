@@ -64,6 +64,9 @@ pkgs.writeShellScript "phone-connect" ''
       point = 0
       for (i = 1; i <= NF; i++) if ($i == "peer") point = 1
       if (point) next
+      # docker0 usually comes first in `ip addr` order and must not be mistaken
+      # for the link the phone is on.
+      if ($2 ~ /^(docker|br-|veth|virbr|podman|cni|tailscale|tun|tap|wg)/) next
       rank = 4
       if ($2 ~ /^wl/) rank = 1
       else if ($2 ~ /^(en|eth)/) rank = 2

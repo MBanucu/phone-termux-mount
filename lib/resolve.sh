@@ -22,6 +22,7 @@ state_dir="${PHONE_STATE_DIR:-@stateDir@}"
 known_hosts="${PHONE_KNOWN_HOSTS:-@known@}"
 routes="${PHONE_ROUTES:-@routes@}"
 wifi_hosts="${PHONE_WIFI_HOSTS:-@wifiHosts@}"
+version="${PHONE_VERSION:-@version@}"
 
 ssh="@ssh@"
 adb="@adb@"
@@ -125,11 +126,29 @@ try_adb() {
 
 # --- tether ----------------------------------------------------------------
 
-# A USB tether is a point-to-point link: the phone is the peer, and its address
-# is assigned per connection, so it is discovered rather than configured.
-tether_hosts() {
+# A USB tether is discovered rather than configured, because its address is
+# handed out per connection. Two shapes exist: a point-to-point link where the
+# phone is the `peer`, and Android's RNDIS tethering, which hands out an
+# ordinary DHCP lease and makes the phone the neighbour that routes everything.
+# Without the second shape a cabled, tethered phone is invisible to this route
+# even though it answers on the port.
+tether_ifaces() {
   "$ip" -o -4 addr show 2>/dev/null | awk '
-    { for (i = 1; i <= NF; i++) if ($i == "peer") { p = $(i + 1); sub(/\/.*$/, "", p); print p } }'
+    $3 == "inet" && $2 != "lo" && ($2 ~ /^(usb|rndis|enx)/ || $2 ~ /^en.*u[0-9]+$/) { print $2 }'
+}
+
+tether_hosts() {
+  peers=$("$ip" -o -4 addr show 2>/dev/null | awk '
+    { for (i = 1; i <= NF; i++) if ($i == "peer") { p = $(i + 1); sub(/\/.*$/, "", p); print p } }')
+  if [ -n "$peers" ]; then
+    printf '%s\n' "$peers"
+    return 0
+  fi
+  for iface in $(tether_ifaces); do
+    "$ip" neigh show dev "$iface" 2>/dev/null | awk '$1 ~ /^[0-9]+\./ { print $1 }'
+    "$ip" -4 route show dev "$iface" 2>/dev/null |
+      awk '{ for (i = 1; i <= NF; i++) if ($i == "via") print $(i + 1) }'
+  done
 }
 
 try_tether() {
@@ -156,6 +175,9 @@ lan_iface() {
       point = 0
       for (i = 1; i <= NF; i++) if ($i == "peer") point = 1
       if (point) next
+      # A container or tunnel interface is not the link the phone is on, and it
+      # is often enumerated first: docker0 must not outrank br0 or bond0.
+      if ($2 ~ /^(docker|br-|veth|virbr|podman|cni|tailscale|tun|tap|wg)/) next
       rank = 4
       if ($2 ~ /^wl/) rank = 1
       else if ($2 ~ /^(en|eth)/) rank = 2
@@ -347,6 +369,8 @@ diagnose() {
 }
 
 # --- main ------------------------------------------------------------------
+
+note "resolver $version: probing $routes"
 
 for route in $routes; do
   case "$route" in
