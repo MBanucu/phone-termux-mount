@@ -52,6 +52,18 @@ let
       esac
     done
     echo "ssh $host" >> "''${FAKE_LOG:?}"
+    for bad in ''${FAKE_SSH_REFUSED_HOSTS:-}; do
+      if [ "$bad" = "$host" ]; then
+        printf 'Connection refused\n' >&2
+        exit 1
+      fi
+    done
+    for bad in ''${FAKE_SSH_TIMEOUT_HOSTS:-}; do
+      if [ "$bad" = "$host" ]; then
+        printf 'Connection timed out\n' >&2
+        exit 1
+      fi
+    done
     for bad in ''${FAKE_SSH_FAIL_HOSTS:-}; do
       if [ "$bad" = "$host" ]; then
         printf '%s\n' "''${FAKE_SSH_ERR:-}" >&2
@@ -153,6 +165,24 @@ let
     avahiBrowse = "${stubs}/avahi-browse";
   };
 
+  # No configured address and no scan: only what the link itself offers, which
+  # is how a wired laptop has to find the phone.
+  resolveLan = import ./lib/resolve.nix {
+    inherit pkgs;
+    port = 8022;
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    routes = [ "wifi" ];
+    wifiHosts = [ ];
+    discovery = false;
+    stateDir = stateDir;
+    knownHostsFile = "/tmp/known";
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
+    ip = "${stubs}/ip";
+    avahiBrowse = "${stubs}/avahi-browse";
+  };
+
   resolveTether = import ./lib/resolve.nix {
     inherit pkgs;
     port = 8022;
@@ -219,8 +249,9 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     FAKE_MOUNT_TARGET=$1 FAKE_FUSERMOUNT=$2 PHONE_MOUNTPOINT=$mp ${prepare}
   }
 
+  # wd <unit state> <mountpoint rc>
   wd() {
-    FAKE_UNIT_STATE=$1 FAKE_MOUNT_RC=$3 PHONE_MOUNTPOINT=$mp ${watchdog}
+    FAKE_UNIT_STATE=$1 FAKE_MOUNT_RC=$2 PHONE_MOUNTPOINT=$mp ${watchdog}
   }
 
   restarts() {
@@ -287,6 +318,14 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     fail "ran adb tcpip on the tether route, which drops the gadget: $(cat "$FAKE_LOG")"
   fi
 
+  echo "--- resolver: a wired link is discovered, not only wl* ---"
+  reset
+  FAKE_IP_ADDR='2: enp3s0    inet 192.0.2.10/24 brd 192.0.2.255 scope global enp3s0' \
+    FAKE_IP_NEIGH='192.0.2.5 dev enp3s0 lladdr 02:00:00:00:00:05 STALE' \
+    FAKE_SSH_RC=0 ${resolveLan}
+  grep -qx '192.0.2.5 8022 wifi' "$PHONE_STATE_DIR/route" \
+    || fail "did not discover the phone over a wired link: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
+
   echo "--- resolver: no route writes nothing and does not guess ---"
   reset
   if msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 ${resolve} 2>&1); then
@@ -319,6 +358,23 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
     *"sshd is not listening"*) ;;
     *) fail "did not diagnose a refused connection: $msg" ;;
   esac
+  case "$msg" in
+    *"isolating clients"*) fail "blamed the router although the port answered: $msg" ;;
+  esac
+
+  echo "--- resolver: a refusal survives a later probe failing differently ---"
+  reset
+  msg=$(FAKE_SSH_REFUSED_HOSTS=192.0.2.1 FAKE_SSH_TIMEOUT_HOSTS=127.0.0.1 \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"sshd is not listening"*) ;;
+    *) fail "lost the refusal when the adb forward timed out after it: $msg" ;;
+  esac
+  case "$msg" in
+    *"isolating clients"*) fail "blamed the router for a host that refused: $msg" ;;
+  esac
 
   echo "--- resolver: an address outside every local subnet is reported as the wrong network ---"
   reset
@@ -328,6 +384,20 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   case "$msg" in
     *"outside every local subnet"*) ;;
     *) fail "did not diagnose the wrong subnet: $msg" ;;
+  esac
+
+  echo "--- resolver: a LAN wider than a /24 is still this link ---"
+  reset
+  msg=$(FAKE_ADB_DEVICES=none FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_ERR='Connection timed out' \
+    FAKE_IP_ADDR='2: eth0    inet 192.0.2.10/16 brd 192.0.255.255 scope global eth0' \
+    FAKE_IP_NEIGH='192.0.2.1 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE' \
+    ${resolve} 2>&1) || true
+  case "$msg" in
+    *"isolating clients"*) ;;
+    *) fail "did not treat a /16 address on this link as on-link: $msg" ;;
+  esac
+  case "$msg" in
+    *"outside every local subnet"*) fail "called an on-link /16 address remote: $msg" ;;
   esac
 
   echo "--- resolver: an unauthorized key is reported as such ---"
@@ -374,12 +444,12 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   echo "--- watchdog: healthy route and mount are left alone ---"
   reset
   printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
-  wd active 0 0
+  wd active 0
   [ "$(restarts)" = 0 ] || fail "restarted a healthy mount"
 
   echo "--- watchdog: a unit already retrying is left alone ---"
   reset
-  msg=$(wd activating 0 0 2>&1)
+  msg=$(wd activating 0 2>&1)
   [ "$(restarts)" = 0 ] || fail "restarted a unit that is already retrying"
   case "$msg" in
     *"leaving it to its own retries"*) ;;
@@ -390,7 +460,7 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   reset
   printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
   msg=$(FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_RC=0 FAKE_RESOLVE_HOST=192.0.2.2 \
-    wd active 0 0 2>&1)
+    wd active 0 2>&1)
   [ "$(restarts)" = 1 ] || fail "did not restart after the route moved: $msg"
   case "$msg" in
     *"route moved from 192.0.2.1 to 192.0.2.2"*) ;;
@@ -399,7 +469,7 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
 
   echo "--- watchdog: no route left restarts instead of hanging ---"
   reset
-  msg=$(FAKE_RESOLVE_HOST= wd active 0 0 2>&1)
+  msg=$(FAKE_RESOLVE_HOST= wd active 0 2>&1)
   [ "$(restarts)" = 1 ] || fail "did not restart when no route answered: $msg"
   case "$msg" in
     *"no route answers"*) ;;
@@ -409,7 +479,7 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
   echo "--- watchdog: sshd answers but the mount is dead ---"
   reset
   printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
-  wd active 0 1
+  wd active 1
   [ "$(restarts)" = 1 ] || fail "did not restart when only the mount was dead"
 
   # Never name a variable `out`: the builder's $out is where this has to write.
