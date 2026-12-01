@@ -64,9 +64,9 @@ let
       stateDir
       knownHostsFile
       hostKeyChecking
-      discovery
-      discoveryWorkers
       ;
+    discovery = cfg.discovery.enable;
+    discoveryWorkers = cfg.discovery.workers;
     routes = routes;
     wifiHosts = wifiHosts;
     adbHost = cfg.sshHost;
