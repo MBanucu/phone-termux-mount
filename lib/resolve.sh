@@ -46,7 +46,11 @@ case "$known_hosts" in
 esac
 route_file="$state_dir/route"
 last_err="$state_dir/last-error"
+# Every probe's stderr, under a "### host" header. One file per attempt would
+# lose the host that answered when a later route fails differently.
+errors="$state_dir/last-errors"
 tried=""
+: >"$errors"
 
 note() { echo "$*" >&2; }
 
@@ -58,17 +62,27 @@ probe() { # host
     *" $1 "*) ;;
     *) tried="$tried $1" ;;
   esac
+  rc=0
   if [ "$1" = "$adb_host" ]; then
     "$ssh" -p "$port" -o BatchMode=yes -o ConnectTimeout=4 \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err"
+      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err" || rc=$?
   else
     "$ssh" -p "$port" -o BatchMode=yes -o ConnectTimeout=4 \
       -o HostKeyAlias=phone-termux \
       -o UserKnownHostsFile="$known_hosts" \
       -o StrictHostKeyChecking="$hkc" \
-      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err"
+      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err" || rc=$?
   fi
+  # Keep what every host said, not only the last one: a refused sshd on Wi-Fi
+  # must not be hidden by the adb forward timing out afterwards.
+  if [ "$rc" -ne 0 ]; then
+    {
+      printf '### %s\n' "$1"
+      cat "$last_err"
+    } >>"$errors"
+  fi
+  return "$rc"
 }
 
 found() { # host route
@@ -131,8 +145,23 @@ try_tether() {
 
 # --- wifi ------------------------------------------------------------------
 
-wifi_iface() {
-  "$ip" -o -4 addr show 2>/dev/null | awk '$2 ~ /^wl/ { print $2; exit }'
+# The link to discover on is this machine's LAN interface, not specifically a
+# wireless one: a wired laptop is an expected place to sit, and the phone's
+# address moves there too. Wireless wins when both are up, then the usual
+# Ethernet names, then anything else that carries an IPv4 address. A
+# point-to-point interface is skipped because the tether route owns its peer.
+lan_iface() {
+  "$ip" -o -4 addr show 2>/dev/null | awk '
+    $3 == "inet" && $2 != "lo" {
+      point = 0
+      for (i = 1; i <= NF; i++) if ($i == "peer") point = 1
+      if (point) next
+      rank = 4
+      if ($2 ~ /^wl/) rank = 1
+      else if ($2 ~ /^(en|eth)/) rank = 2
+      if (best == "" || rank < best_rank) { best = $2; best_rank = rank }
+    }
+    END { if (best != "") print best }'
 }
 
 neighbours() { # iface
@@ -166,7 +195,10 @@ sweep() { # iface
   [ -n "$cidr" ] || return 0
   base="${cidr%/*}"
   plen="${cidr#*/}"
-  [ "$plen" = "24" ] || return 0
+  # One bounded /24 at most: on a wider LAN that is the /24 this machine sits
+  # in, never a sweep of the whole /16. On a narrower link the neighbours and
+  # mDNS have already been tried.
+  [ "$plen" -le 24 ] || return 0
   prefix="${base%.*}"
   # Our own addresses and the default gateway are never the phone.
   skip=$(
@@ -192,7 +224,7 @@ sweep() { # iface
 }
 
 try_wifi() {
-  iface=$(wifi_iface || true)
+  iface=$(lan_iface || true)
   candidates="$wifi_hosts"
   if [ -n "$iface" ]; then
     for neighbour in $(neighbours "$iface"); do
@@ -208,7 +240,7 @@ try_wifi() {
       esac
     done
     if [ "$do_discovery" = 1 ]; then
-      note "wifi: looking for port $port on $iface"
+      note "wifi: looking for port $port on $iface (bounded /24 scan)"
       for hit in $(sweep "$iface"); do
         case " $candidates " in
           *" $hit "*) ;;
@@ -229,16 +261,24 @@ try_wifi() {
 
 # --- diagnostics -----------------------------------------------------------
 
+# Any prefix length, not just /24: on a /16 the answer decides between "the
+# router drops us" and "we are on a different network", and calling an on-link
+# address remote sends the reader after the wrong problem.
 subnet_of() { # ip -> the local CIDR containing it, if any
-  for cidr in $("$ip" -o -4 addr show 2>/dev/null | awk '
-    { for (i = 1; i <= NF; i++) if ($i == "inet") print $(i + 1) }'); do
-    base="${cidr%/*}"
-    plen="${cidr#*/}"
-    case "$plen" in
-      24) [ "${1%.*}" = "${base%.*}" ] && { echo "$cidr"; return 0; } ;;
-    esac
-  done
-  return 1
+  "$ip" -o -4 addr show 2>/dev/null | awk -v want="$1" '
+    function atoi(a) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
+    function block(a, plen) { return int(atoi(a) / 2 ^ (32 - plen)) }
+    $3 == "inet" {
+      cidr = $4
+      plen = cidr; sub(/.*\//, "", plen); plen += 0
+      base = cidr; sub(/\/.*/, "", base)
+      if (plen >= 1 && plen <= 32 && block(base, plen) == block(want, plen)) {
+        print cidr
+        found = 1
+        exit
+      }
+    }
+    END { exit(found ? 0 : 1) }'
 }
 
 has_neigh() {
@@ -250,8 +290,26 @@ diagnose() {
     note "no route could be attempted (routes: $routes)"
     return
   fi
+
+  saw() { grep -qi -- "$1" "$errors" 2>/dev/null; }
+
+  # What one host said back. A refusal, an unauthorized key and a changed host
+  # key all prove something answered on that port, so the ARP/isolation lines
+  # for that host would contradict the real cause.
+  answered() { # stderr
+    printf '%s\n' "$1" |
+      grep -qiE 'Connection refused|Permission denied|Host key verification failed'
+  }
+
+  err_of() { # host -> that host's stderr, out of the shared file
+    awk -v h="$1" '/^### / { show = ($2 == h); next } show' "$errors" 2>/dev/null || true
+  }
+
   for host in $tried; do
     [ "$host" = "$adb_host" ] && continue
+    if answered "$(err_of "$host")"; then
+      continue
+    fi
     if has_neigh "$host"; then
       if subnet_of "$host" >/dev/null; then
         note "$host is on this link but port $port is not reachable: the router is probably isolating clients (AP/client isolation, guest network) or a firewall drops it"
@@ -264,14 +322,21 @@ diagnose() {
       note "$host is outside every local subnet: the phone is on another SSID/VLAN, or its lease moved and discovery has not caught up"
     fi
   done
-  if grep -qi 'Connection refused' "$last_err" 2>/dev/null; then
+
+  if saw 'No route to host'; then
+    note "No route to host means ARP never resolved: the phone is not on this L2, or its lease moved before discovery caught up"
+  fi
+
+  if saw 'Connection refused'; then
     note "sshd is not listening on port $port (connection refused)"
-  elif grep -qi 'Permission denied' "$last_err" 2>/dev/null; then
+  elif saw 'Permission denied'; then
     note "the key is not authorized in Termux's ~/.ssh/authorized_keys"
-  elif grep -qi 'Host key verification failed' "$last_err" 2>/dev/null; then
+  elif saw 'Host key verification failed'; then
     note "the phone's host key does not match $known_hosts; it was replaced or another device answers on that address"
     for host in $tried; do
       [ "$host" = "$adb_host" ] && continue
+      # Name the host whose key actually failed, not simply the first tried.
+      err_of "$host" | grep -qi 'Host key verification failed' || continue
       # Entries are keyed by HostKeyAlias, so the scanned address has to be
       # rewritten to the alias or the next probe will not find it.
       note "  re-pin it: ssh-keyscan -p $port $host 2>/dev/null | sed \"s/^\\[$host\\]:$port/[phone-termux]:$port/\" >> $known_hosts"

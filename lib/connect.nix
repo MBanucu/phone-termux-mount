@@ -54,13 +54,25 @@ pkgs.writeShellScript "phone-connect" ''
   fi
 
   # Candidates: the configured host first, then the neighbours we have talked
-  # to on the Wi-Fi link, so a DHCP change that moved the phone does not need a
-  # config edit. The default route is no help here: USB tethering installs one
-  # too, and connecting through it would still depend on the cable.
-  wl=$(ls /sys/class/net 2>/dev/null | grep '^wl' | head -n 1 || true)
+  # to on the local link, so a DHCP change that moved the phone does not need a
+  # config edit. The link is the LAN interface, not specifically a wireless one,
+  # because adb over TCP also works from a wired dock. The default route is no
+  # help here: USB tethering installs one too, and connecting through it would
+  # still depend on the cable.
+  lan=$(ip -o -4 addr show 2>/dev/null | awk '
+    $3 == "inet" && $2 != "lo" {
+      point = 0
+      for (i = 1; i <= NF; i++) if ($i == "peer") point = 1
+      if (point) next
+      rank = 4
+      if ($2 ~ /^wl/) rank = 1
+      else if ($2 ~ /^(en|eth)/) rank = 2
+      if (best == "" || rank < best_rank) { best = $2; best_rank = rank }
+    }
+    END { if (best != "") print best }')
   neighbours=""
-  if [ -n "$wl" ]; then
-    neighbours=$(ip neigh show dev "$wl" 2>/dev/null | awk '$1 ~ /^[0-9]+\./ { print $1 }')
+  if [ -n "$lan" ]; then
+    neighbours=$(ip neigh show dev "$lan" 2>/dev/null | awk '$1 ~ /^[0-9]+\./ { print $1 }')
   fi
 
   candidates="$host"
