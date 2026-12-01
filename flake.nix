@@ -25,11 +25,11 @@
       #   nix run .#phone-termux-link
       # Override with PHONE_PORT / PHONE_HOST / PHONE_USER / PHONE_KEY.
       packages = forAllSystems (pkgs: {
-        phone-termux-link = import ./lib/resolve.nix { inherit pkgs; };
-        phone-termux-resolve = import ./lib/resolve.nix { inherit pkgs; };
+        phone-termux-link = import ./lib/resolve.nix { inherit pkgs version; };
+        phone-termux-resolve = import ./lib/resolve.nix { inherit pkgs version; };
         # The same resolver, named for the job it does by hand: probe every
         # configured route and print why none of them answered.
-        phone-termux-probe = import ./lib/resolve.nix { inherit pkgs; };
+        phone-termux-probe = import ./lib/resolve.nix { inherit pkgs version; };
         # Establishes the Wi-Fi transport on its own:
         #   PHONE_HOST=10.223.158.226 nix run .#phone-connect
         phone-connect = import ./lib/connect.nix { inherit pkgs; };
