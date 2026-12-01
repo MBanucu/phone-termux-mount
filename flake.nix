@@ -36,14 +36,26 @@
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.phone-termux-link;
       });
 
-      apps = forAllSystems (pkgs: {
-        default = self.apps.${pkgs.stdenv.hostPlatform.system}.phone-connect;
-        phone-connect = {
-          type = "app";
-          # writeShellScript makes the store path the executable itself.
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.phone-connect}";
-        };
-      });
+      apps = forAllSystems (
+        pkgs:
+        let
+          p = self.packages.${pkgs.stdenv.hostPlatform.system};
+          # writeShellScript makes the store path a file, and `nix run` looks for
+          # $out/bin/<name>: naming the file as the program is what makes these
+          # runnable, including the probe the troubleshooting section gives.
+          helper = name: {
+            type = "app";
+            program = "${p.${name}}";
+          };
+        in
+        {
+          default = self.apps.${pkgs.stdenv.hostPlatform.system}.phone-connect;
+          phone-connect = helper "phone-connect";
+          phone-termux-link = helper "phone-termux-link";
+          phone-termux-resolve = helper "phone-termux-resolve";
+          phone-termux-probe = helper "phone-termux-probe";
+        }
+      );
 
       # The self-heal logic, exercised with stubbed commands so it needs no
       # phone, FUSE mount, systemd or root: nix flake check
@@ -109,6 +121,13 @@
               *phone-termux-mount*) ;;
               *) echo "unexpected ExecStart: ${svc.serviceConfig.ExecStart}" >&2; exit 1 ;;
             esac
+            # The unit and the resolver name the module that produced them, so a
+            # stale generation is recognisable instead of looking like a live failure.
+            case "${toString svc.serviceConfig.Environment}" in
+              *PHONE_TERMUX_MODULE_VERSION=${version}*) ;;
+              *) echo "unit does not record the module version: ${toString svc.serviceConfig.Environment}" >&2; exit 1 ;;
+            esac
+            grep -q 'PHONE_VERSION:-${version}' ${builtins.elemAt svc.serviceConfig.ExecStartPre 1}
             # Reading the generated pre-start forces it to build, which is what
             # evaluates the option plumbing: a nested option passed where a
             # scalar is expected only fails once the script is substituted.

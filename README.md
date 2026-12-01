@@ -151,6 +151,25 @@ services.phoneTermuxMount = {
 };
 ```
 
+### A cabled phone with tethering on
+
+USB tethering hands this machine an ordinary DHCP lease, so the phone is the neighbour
+that routes everything rather than a point-to-point `peer`. Name the fallbacks instead of
+pinning one address:
+
+```nix
+routes = [ "tether" "wifi" "adb" ];
+```
+
+Two configurations that look reasonable and still leave a cabled phone unreachable:
+
+- A `wifi.host` pin is only ever useful while that address is on the link this machine is
+  on. When the AP or its subnet changes, the pin becomes a dead address that is still
+  probed first, and the journal names it while the phone sits on the cable. Discovery is
+  what finds the phone, so leave `discovery.enable` on.
+- `transport = "direct"` expands to `[ "wifi" "tether" ]` with no `adb`, so the forward
+  that already works over the cable is never tried.
+
 ## Using it
 
 ```console
@@ -175,9 +194,11 @@ that file rather than deciding again.
   a wired laptop discovers the phone too; on a LAN wider than `/24` the scan walks only
   the local `/24`. The scan is capped in parallelism, per-connection timeout and total
   runtime.
-- **`tether`** — the peer address of a point-to-point USB-tethering interface. It is
-  discovered from `ip -4 addr`, so a subnet change on every connect is expected. No adb,
-  no `adb tcpip`, and the phone's Wi-Fi may be off.
+- **`tether`** — the peer address of a point-to-point USB-tethering interface, or, on
+  Android's RNDIS tethering (which has no `peer` and hands out an ordinary lease), the
+  neighbour and gateway of the USB interface. It is discovered from `ip -4 addr` and
+  `ip neigh`, so a subnet change on every connect is expected. No adb, no `adb tcpip`,
+  and the phone's Wi-Fi may be off.
 - **`adb`** — `adb forward tcp:8022 tcp:8022` on `sshHost`. This is the only route that
   can start `sshd` remotely, through the bridge app.
 

@@ -21,6 +21,9 @@
   stateDir ? "/run/phone-termux",
   knownHostsFile ? null,
   hostKeyChecking ? "accept-new",
+  # Printed before probing, so a journal or a probe run says which module built
+  # the resolver it is looking at.
+  version ? "unknown",
   # Only replaced to exercise this without a phone; see checks.nix.
   ssh ? "${pkgs.openssh}/bin/ssh",
   adb ? "${pkgs.android-tools}/bin/adb",
@@ -35,7 +38,12 @@ pkgs.writeShellScript "phone-termux-resolve" (
   builtins.readFile (
     pkgs.replaceVars ./resolve.sh {
       port = toString port;
-      inherit remoteUser adbHost hostKeyChecking;
+      inherit
+        remoteUser
+        adbHost
+        hostKeyChecking
+        version
+        ;
       key = if identityFile == null then "" else toString identityFile;
       known = if knownHostsFile == null then "" else toString knownHostsFile;
       routes = builtins.concatStringsSep " " routes;
