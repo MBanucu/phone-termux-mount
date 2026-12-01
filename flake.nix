@@ -49,28 +49,41 @@
         # options, and gives the unit one pre-start per responsibility.
         module =
           let
-            eval = import (pkgs.path + "/nixos/lib/eval-config.nix") {
-              system = pkgs.stdenv.hostPlatform.system;
-              modules = [
-                ./module.nix
-                {
-                  services.phoneTermuxMount = {
-                    enable = true;
-                    user = "tester";
-                    remoteUser = "u0_a1";
-                    routes = [
-                      "wifi"
-                      "tether"
-                      "adb"
-                    ];
-                    wifi.hosts = [ "192.0.2.1" ];
-                    stateDir = "/run/phone-termux";
-                  };
-                }
+            evalWith =
+              extra:
+              import (pkgs.path + "/nixos/lib/eval-config.nix") {
+                system = pkgs.stdenv.hostPlatform.system;
+                modules = [
+                  ./module.nix
+                  {
+                    services.phoneTermuxMount = {
+                      enable = true;
+                      user = "tester";
+                      remoteUser = "u0_a1";
+                      stateDir = "/run/phone-termux";
+                    }
+                    // extra;
+                  }
+                ];
+              };
+            eval = evalWith {
+              routes = [
+                "wifi"
+                "tether"
+                "adb"
               ];
+              wifi.hosts = [ "192.0.2.1" ];
             };
             svc = eval.config.systemd.services.phone-termux-mount;
             opts = eval.config.services.phoneTermuxMount;
+            resolverOf =
+              extra:
+              builtins.elemAt (evalWith extra).config.systemd.services.phone-termux-mount.serviceConfig.ExecStartPre 1;
+            usbResolver = resolverOf { connection = "usb"; };
+            directResolver = resolverOf {
+              transport = "direct";
+              wifi.hosts = [ "192.0.2.1" ];
+            };
           in
           pkgs.runCommand "phone-termux-module-check" { } ''
             test "${svc.description}" = "Termux home from the phone (sshfs over wifi/tether/adb)"
@@ -84,6 +97,10 @@
             # evaluates the option plumbing: a nested option passed where a
             # scalar is expected only fails once the script is substituted.
             grep -q '^do_discovery="1"' ${builtins.elemAt svc.serviceConfig.ExecStartPre 1}
+            # The deprecated aliases keep their old meaning: usb is the adb
+            # forward, direct is the network routes with no forward.
+            grep -q 'routes="''${PHONE_ROUTES:-adb}"' ${usbResolver}
+            grep -q 'routes="''${PHONE_ROUTES:-wifi tether}"' ${directResolver}
             touch $out
           '';
       });
