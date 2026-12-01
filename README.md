@@ -4,30 +4,51 @@
 
 ![A host terminal: systemctl status phone-termux-mount reporting active, mount | grep sshfs showing u0_a514@<phone> mounted at /home/michi/phone-termux as fuse.sshfs, and ls of the mounted screenshot-demo directory listing alpha.txt, beta.txt and notes.md](docs/images/phone-termux-mount.png)
 
-NixOS module that mounts a Termux home directory from an adb-connected Android phone
-over sshfs, with one systemd unit that keeps the `adb forward` and Termux's `sshd`
-alive alongside the mount.
+NixOS module that mounts a Termux home directory from an Android phone over sshfs.
+It reaches the phone over whichever link is up — an adb forward, USB tethering, or
+Wi-Fi — and keeps the route, Termux's `sshd` and the mount alive with systemd.
 
 ```console
 $ ls ~/phone-termux
 android-sdk  go  projects      # Termux' own home, as a normal directory
 ```
 
-No root on the phone, no debuggable Termux, no Samba: it is plain SSH over the adb
-forward you would otherwise set up by hand.
+No root on the phone, no debuggable Termux, no Samba: it is plain SSH over a link
+you would otherwise set up by hand.
 
 ## What it sets up
 
 | Piece | Purpose |
 |---|---|
-| `phone-termux-mount.service` | runs as **your user**, sshfs mounting `/data/data/com.termux/files/home` in the foreground. Its `ExecStartPre` first clears a stale mountpoint (see [Troubleshooting](#troubleshooting)), then differs by transport: `adb` waits for the phone, creates `adb forward tcp:8022 tcp:8022`, then checks sshd; `direct` only checks sshd. In both cases the phone is asked to start sshd through the [`termux-adb-bridge`](https://github.com/MBanucu/termux-adb-bridge) app when it does not answer. `ExecStop` unmounts with a lazy fallback, and a mount that stays busy is a degraded stop rather than a failed one |
-| `phone-termux-mount-watchdog.timer` | every 2 min, probes sshd over **both** the Wi-Fi address and the adb forward, **and** the mountpoint itself; when a mount that claims to be `active` no longer answers, restarts the mount unit so it resyncs instead of sitting there dead |
+| `phone-termux-mount.service` | runs as **your user**, sshfs mounting `/data/data/com.termux/files/home` in the foreground. Its `ExecStartPre` first clears a stale mountpoint (see [Troubleshooting](#troubleshooting)), then runs the resolver, which probes the configured routes in order and writes the winner to `/run/phone-termux/route`. The mount re-probes only that host before `exec sshfs`. `ExecStop` unmounts with a lazy fallback, and a mount that stays busy is a degraded stop rather than a failed one |
+| `phone-termux-mount-watchdog.timer` | every 2 min, re-probes the route the resolver wrote and the mountpoint itself; when the route moved it re-runs the resolver once, and when a mount that claims to be `active` no longer answers it restarts the mount unit so it resyncs instead of sitting there dead |
 
 The mount is started at boot and restarted every 30 s while the phone is unreachable, so
 replugging or rebooting the phone heals on its own. Because sshfs runs as your user,
 files come back owned by you (`idmap=user`) with no `uid=`/`gid=` guesswork — which
 matters, since NixOS assigns normal-user ids at activation and they are `null` while the
 configuration is evaluated.
+
+## Which link is in use
+
+The phone can be on five different links. They need different preparation, hand out
+different addresses and fail in different ways, so know which one you are on before the
+error text means anything. A candidate only wins when SSH answers as `remoteUser` with
+the mount's key; ICMP and an open port are not accepted as proof.
+
+| Link | Needs | Address | Usual failure |
+|---|---|---|---|
+| adb over USB | authorized adb, cable | `127.0.0.1:8022` (forward) | cable or adb authorization |
+| adb over TCP | `adb tcpip 5555` once, same L2 | `host:5555` | a reboot returns adbd to USB-only |
+| USB tether | tethering on, **no adb** | per-boot peer address, discovered | address changes on every connect |
+| laptop AP (PhoneLink) | the AP up, DHCP reservation | `192.168.77.232` | AP not up |
+| home router | same L2, no client isolation | router DHCP, discovered | isolation, wrong subnet, lease change |
+
+Only the adb links can start `sshd` remotely (through the
+[`termux-adb-bridge`](https://github.com/MBanucu/termux-adb-bridge) app). The Wi-Fi and
+tether links need Termux already running, so use [Termux:Boot](#sshd-at-boot) for those.
+`adb tcpip` restarts adbd and drops USB tethering for a few seconds; the resolver never
+runs it on the `tether` route.
 
 ## Requirements
 
@@ -39,11 +60,12 @@ On the phone, once:
    mount happens in the background.
 3. Optional but recommended: [`com.termux.adbbridge`](https://github.com/MBanucu/termux-adb-bridge)
    installed and granted, so `startSshd` can restart `sshd` without you touching the phone.
-4. For `transport = "direct"` (no adb at all), `sshd` must start on its own after a
-   reboot — see [sshd at boot](#sshd-at-boot).
+4. For the `wifi` and `tether` routes, `sshd` must start on its own after a reboot —
+   see [sshd at boot](#sshd-at-boot).
 
-On the NixOS machine: `adb devices` must show the phone as `device` (that authorizes
-USB access; adb's udev rules are enabled by this module).
+On the NixOS machine: for the `adb` route, `adb devices` must show the phone as `device`
+(that authorizes USB access; adb's udev rules are enabled by this module). The `tether`
+and `wifi` routes do not need adb at all.
 
 ## Install
 
@@ -89,98 +111,97 @@ imports = [ "${builtins.fetchTarball "https://github.com/MBanucu/phone-termux-mo
 | Option | Default | Meaning |
 |---|---|---|
 | `enable` | `false` | turn the module on |
-| `transport` | `"adb"` | `adb` for the forward over adb, `direct` for ssh straight to the phone's sshd |
-| `connection` | `"auto"` | `auto` tries `wifi.host` then the adb forward, `wifi` pins Wi-Fi, `usb` pins the adb forward |
-| `user` | — | local account owning the mountpoint, running the adb forward |
+| `routes` | derived | routes to try, in order: `wifi`, `tether`, `adb`. `null` derives it from the deprecated options below |
+| `user` | — | local account owning the mountpoint and running the mount |
 | `remoteUser` | — | Termux's Linux user (`whoami` in Termux, e.g. `u0_a514`) |
 | `sshHost` | `"127.0.0.1"` | host of the adb forward |
 | `port` | `8022` | sshd and forward port |
 | `remotePath` | `/data/data/com.termux/files/home` | directory to mount |
 | `mountpoint` | `/home/<user>/phone-termux` | where it appears locally |
 | `identityFile` | `/home/<user>/.ssh/id_ed25519_phone` | key authorized in Termux |
-| `startSshd` | `true` | ask the bridge app to start sshd when it does not answer |
+| `startSshd` | `true` | on the adb route, ask the bridge app to start sshd when it does not answer |
 | `extraOptions` | `[]` | extra sshfs options, e.g. `[ "cache=yes" ]` |
-| `watchdog.enable` | `true` | restart the mount when sshd or the mountpoint stops answering |
-| `watchdog.interval` | `"2min"` | how often the watchdog probes sshd |
-| `wifi.enable` | `false` | use adb over Wi-Fi instead of the cable, and prefer it when available |
-| `wifi.host` | — | the phone's address on the network (required when `wifi.enable`) |
-| `wifi.port` | `5555` | port adbd listens on in TCP mode |
-| `wifi.bootstrapUsb` | `true` | if nothing listens yet and the phone is on USB, run `adb tcpip` once |
+| `stateDir` | `/run/phone-termux` | where the resolver writes the chosen route and its diagnostics |
+| `knownHostsFile` | `/home/<user>/.ssh/known_hosts_phone` | pinned host key for the `wifi` and `tether` routes |
+| `hostKeyChecking` | `"accept-new"` | OpenSSH checking on `wifi`/`tether`: `accept-new`, `strict` or `off` |
+| `discovery.enable` | `true` | scan the Wi-Fi link when no configured address answers |
+| `discovery.workers` | `32` | parallel connections during that scan |
+| `watchdog.enable` | `true` | restart the mount when its route or mountpoint stops answering |
+| `watchdog.interval` | `"2min"` | how often the watchdog probes |
+| `wifi.host` | — | one phone address on the LAN; alias of the first `wifi.hosts` entry |
+| `wifi.hosts` | `[]` | ordered LAN candidates, tried before discovery |
+| `wifi.port` | `5555` | port adbd listens on in TCP mode, used by `phone-connect` |
+| `wifi.bootstrapUsb` | `true` | `phone-connect` may run `adb tcpip` once when the phone is on USB |
+| `connection` | `"auto"` | **deprecated**: `auto` → default order, `wifi` → `[ "wifi" ]`, `usb` → `[ "adb" ]` |
+| `transport` | `"adb"` | **deprecated**: `direct` → `[ "wifi" "tether" ]`, `adb` → keeps the forward available |
 
-## Using it
+### Migrating from `transport` / `connection`
 
-```console
-$ ls ~/phone-termux                       # the mounted home
-$ systemctl status phone-termux-mount     # mount + forward/sshd state
-$ journalctl -u phone-termux-mount -e     # its log
-$ systemctl restart phone-termux-mount    # re-run forward + sshd + mount
-```
-
-## Cable-free mode
+The old options still evaluate unchanged. `connection = "usb"` keeps meaning the adb
+forward, and `transport = "direct"` now expands to `[ "wifi" "tether" ]` — no forward is
+created behind your back. To be explicit, name the routes instead:
 
 ```nix
 services.phoneTermuxMount = {
   enable = true;
   user = "michi";
   remoteUser = "u0_a514";
-  wifi = {
-    enable = true;
-    host = "192.168.77.232";   # the phone's wlan0 address
-  };
+  routes = [ "wifi" "tether" "adb" ];   # try Wi-Fi, then USB tethering, then adb
+  wifi.hosts = [ "192.168.77.232" ];    # optional pin; discovery is the fallback
 };
 ```
 
-Before mounting, the unit runs `phone-connect`, which makes sure an adb transport
-exists over the network, then uses `host:5555` in preference to USB:
+## Using it
 
-1. already connected over TCP → nothing to do
-2. `adb connect host:5555`
-3. otherwise try the Wi-Fi neighbours from the ARP table (handy when the phone's
-   address is DHCP and you do not want to pin it)
-4. if nothing listens but the phone is on USB, `adb tcpip 5555` once, then retry
+```console
+$ ls ~/phone-termux                       # the mounted home
+$ systemctl status phone-termux-mount     # mount state
+$ journalctl -u phone-termux-mount -e     # its log, including the route it chose
+$ systemctl restart phone-termux-mount    # re-resolve and mount
+$ cat /run/phone-termux/route             # host port route the resolver picked
+```
 
-The catch: classic TCP mode does **not** survive a reboot, because adbd comes back
-USB-only. After a power cycle you need one USB connection (or Android's Wireless
-debugging toggle, whose port is random and handled by mDNS instead) before the
-module can go cable-free again.
+## Routes
 
-Run the helper on its own with:
+The resolver tries the routes in order. Each candidate is probed with the mount's key
+as `remoteUser`; the first success is written atomically to
+`/run/phone-termux/route` and printed in the journal, and the mount and watchdog use
+that file rather than deciding again.
+
+- **`wifi`** — the phone's LAN address. Configured addresses (`wifi.hosts` /
+  `wifi.host`) are tried first, then neighbours from `ip neigh`, then hosts advertising
+  `_ssh._tcp` or `_adb-tls-connect._tcp`, then a bounded `/24` scan of the interface for
+  port 8022. The scan is capped in parallelism, per-connection timeout and total runtime.
+- **`tether`** — the peer address of a point-to-point USB-tethering interface. It is
+  discovered from `ip -4 addr`, so a subnet change on every connect is expected. No adb,
+  no `adb tcpip`, and the phone's Wi-Fi may be off.
+- **`adb`** — `adb forward tcp:8022 tcp:8022` on `sshHost`. This is the only route that
+  can start `sshd` remotely, through the bridge app.
+
+A DHCP lease change heals on the next resolver run (mount restart or watchdog interval)
+without a rebuild: the route is keyed by `HostKeyAlias`, not by address, so a new lease
+does not look like a changed host key.
+
+### Cable-free ADB (the `phone-connect` helper)
+
+Classic `adb tcpip` mode still exists, but it is separate from the sshfs routes: the
+module talks to Termux's `sshd` over Wi-Fi directly, so it does not need `adb connect`.
+Use `phone-connect` only when you want an adb transport over the network for other
+purposes:
 
 ```console
 $ nix run github:MBanucu/phone-termux-mount#phone-connect
 $ PHONE_HOST=192.168.77.232 nix run .#phone-connect
 ```
 
-## Wi-Fi down, cable in
-
-A phone whose Wi-Fi dropped is not a dead phone. With the default
-`connection = "auto"`, the mount, the pre-start probe and the watchdog all try
-`wifi.host` first and then `127.0.0.1:8022`, where an `adb forward` still reaches
-the same sshd over USB — even when `transport = "direct"`, whose whole point is
-that it otherwise needs no adb. The pre-start step creates that forward when the
-Wi-Fi address does not answer:
-
-```nix
-services.phoneTermuxMount = {
-  enable = true;
-  user = "michi";
-  remoteUser = "u0_a514";
-  transport = "direct";
-  wifi.host = "192.168.77.232";
-  connection = "auto";   # default: wifi, then adb
-};
-```
-
-Pin `connection = "wifi"` to refuse the cable fallback, or `"usb"` to use only
-the adb forward. The error messages now name both routes they tried, so "is
-Termux running?" no longer appears as the only suspect when the cable is plainly
-attached.
-
+It connects to `host:5555`, falls back to ARP neighbours, and may run `adb tcpip 5555`
+once when the phone is on USB. TCP mode does **not** survive a reboot, because adbd comes
+back USB-only.
 ## sshd at boot
 
-`transport = "direct"` talks to the phone's own `sshd`, so nothing needs keeping alive —
-but `sshd` has to be running after a reboot, and Termux only starts it when someone asks.
-The supported way is the official [Termux:Boot](https://github.com/termux/termux-boot)
+The `wifi` and `tether` routes talk to the phone's own `sshd`, so nothing needs keeping
+alive — but `sshd` has to be running after a reboot, and Termux only starts it when
+someone asks. The supported way is the official [Termux:Boot](https://github.com/termux/termux-boot)
 add-on plus a script in `~/.termux/boot/`.
 
 1. Install Termux:Boot **from the same source as Termux**. It shares Termux's UID
@@ -239,22 +260,47 @@ force-stopped or its data cleared.
 
 ## Troubleshooting
 
-**`~/phone-termux` is empty or `ls` hangs.** The unit could not reach sshd. Check
-`journalctl -u phone-termux-mount -e`; typical causes are Termux force-stopped by the
-battery optimizer, or `sshd` never started. The unit retries every 30 s, so fixing the
-phone is often enough; otherwise:
+**`~/phone-termux` is empty or `ls` hangs.** Read the resolver's diagnosis first — the
+journal, the last SSH error, and the same probe run by hand:
 
 ```console
-$ sudo systemctl restart phone-termux-mount
+$ journalctl -u phone-termux-mount -e | tail -20
+$ cat /run/phone-termux/last-error
+$ sudo nix run .#phone-termux-probe    # or: nix run github:MBanucu/phone-termux-mount#phone-termux-probe
 ```
 
+The message names the cause; the first case to rule out on a normal router is **client
+isolation**:
+
+| Message | Cause | Fix |
+|---|---|---|
+| "is on this link but port 8022 is not reachable … isolating clients" | ARP resolved, TCP is dropped | disable AP/client isolation or the guest network; move both to the same SSID; try a wired laptop |
+| "no ARP reply … Wi-Fi off, or the router isolates clients" | the address is on-link but silent | check the phone's Wi-Fi; then the same isolation fix |
+| "outside every local subnet … another SSID/VLAN, or its lease moved" | wrong network or a stale lease | go back to the same SSID/VLAN, or wait for discovery; the next resolver run picks the new lease |
+| "sshd is not listening on port 8022 (connection refused)" | host is there, sshd is not | start sshd, install Termux:Boot, or use the adb bridge |
+| "the key is not authorized" | wrong key in Termux | put the mount's public key in `~/.ssh/authorized_keys` |
+| "host key does not match … re-pin it" | the phone's key changed or another device answers | run the printed `ssh-keyscan` command, then restart the mount |
+
+`No route to host` (`EHOSTUNREACH`) is not a dead sshd — it means ARP never resolved, so
+the phone is not on this L2 or the router is isolating it. A dead sshd is
+`Connection refused`; a silent drop is `Connection timed out`.
+
+**The phone moved (new router, new SSID, a lease change).** No rebuild: the resolver
+reads `wifi.hosts`, the neighbour table, mDNS and a bounded scan, then writes the new
+address to `/run/phone-termux/route`. The watchdog re-runs it when the old route stops
+answering, and a DHCP change does not trigger a host-key mismatch because entries are
+keyed by `HostKeyAlias`, not by IP. If discovery is disabled, add the new address to
+`wifi.hosts` or turn `discovery.enable` back on.
+
 **Worked, then hung after replugging the phone.** The unit notices the sshfs process
-dying when the forward goes away and restarts, re-creating the forward first. If it does
+dying when the link goes away and restarts, re-running the resolver first. If it does
 not recover, `sudo systemctl restart phone-termux-mount`.
 
-**Both USB and Wi-Fi are attached.** Every unit and script resolves one transport
-explicitly (`PHONE_SERIAL`, else the configured Wi-Fi serial, else the only device,
-else USB), because bare `adb` refuses to choose: `adb: more than one device/emulator`.
+**Both USB and Wi-Fi are attached.** The resolver probes the configured routes in order
+and stops at the first that answers as `remoteUser`; the mount and watchdog use that one
+file, so they cannot disagree. `adb` itself is only asked for the `adb` route, and the
+helper picks the only attached device rather than letting bare adb fail with
+`more than one device/emulator`.
 
 **A sshfs died and left the mountpoint dead.** `~/phone-termux` says `Transport endpoint
 is not connected` and every mount attempt fails with `fuse: failed to access mountpoint`.
@@ -305,19 +351,20 @@ sshfs is started with `reconnect`, which is what makes a short network hiccup
 survivable — but it also means sshfs does **not** exit when sshd dies or the phone drops
 off the network. The unit keeps saying `active` while the mount answers nothing.
 
-The watchdog closes that gap. Every `watchdog.interval` it does two probes. First the
-tunnel, as root with the mount's key, over every route the mount may use:
+The watchdog closes that gap. Every `watchdog.interval` it first probes the one route the
+resolver wrote (the same `/run/phone-termux/route` the mount used), as root with the
+mount's key. When that route stops answering it re-runs the resolver once, so a new DHCP
+lease or a switch from Wi-Fi to tether is followed instead of restarting into the same
+dead address:
 
 ```console
-ssh -p 8022 … u0_a514@192.168.77.232 true         # Wi-Fi
-ssh -p 8022 … u0_a514@127.0.0.1 true              # adb forward
+$ cat /run/phone-termux/route       # e.g. 192.168.77.232 8022 wifi
+$ ssh -p 8022 -i … u0_a514@192.168.77.232 true
 ```
 
-A phone with Wi-Fi off but the cable attached answers on the second one, so that is a
-healthy tunnel, not a dead phone. Only when neither answers does it restart the unit
-straight away. Otherwise it probes the mount itself — one `stat` of the mountpoint, run
-as the mounting user because the mount is not `allow_other` and even root gets `EACCES`
-on a healthy one:
+If the resolver still finds nothing it restarts the unit. Otherwise it probes the mount
+itself — one `stat` of the mountpoint, run as the mounting user because the mount is not
+`allow_other` and even root gets `EACCES` on a healthy one:
 
 ```console
 runuser -u michi -- timeout 10 stat -c %d /home/michi/phone-termux
@@ -346,37 +393,47 @@ $ journalctl -u phone-termux-mount-watchdog -n 20
 
 ## Security notes
 
-- Host keys are not verified (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`)
-  because the only route is the loopback adb forward; the transport is USB, and the
-  alternative is pinning `/dev/null`-grade trust anyway. If you tunnel over a network
-  instead, set `extraOptions = [ "StrictHostKeyChecking=yes" ]` and give root a known_hosts.
+- On the `wifi` and `tether` routes the phone's host key is checked: the first use pins
+  it into `knownHostsFile` (default `~/.ssh/known_hosts_phone`) under the stable alias
+  `[phone-termux]:8022`, `accept-new` is the default, and `strict` is available once the
+  key is pre-pinned. A changed key stops the mount and prints the exact `ssh-keyscan`
+  command to re-pin it; nothing falls back silently. A DHCP lease change is not a key
+  change because the entry is keyed by the alias, not the address. The loopback `adb`
+  route keeps `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null`: its transport
+  is the cable.
+- `hostKeyChecking = "off"` exists for a throwaway network and is not recommended: the
+  address can be reassigned or spoofed, and the host key is the only thing identifying
+  the phone.
 - Everything with access to the local adb server can do the same thing by hand. This
   module automates it, it does not widen access.
 - `identityFile` must be readable by the mounting user and have no passphrase, since the mount happens unattended. Use a key dedicated to this mount.
 
 ## Checks
 
-`nix flake check` exercises the self-heal scripts — the pre-mount clear, the unmount
-fallback, the endpoint choice, the sshd pre-start probe and the watchdog's decision —
-with stubbed `findmnt`, `fusermount3`, `ssh`, `adb`, `sshfs`, `runuser` and `systemctl`.
+`nix flake check` exercises the resolver and the self-heal scripts — the pre-mount clear,
+the unmount fallback, route selection (`wifi`, `tether`, `adb`), the USB-tether peer
+discovery, the watchdog's decision and every diagnostic row — with stubbed `findmnt`,
+`fusermount3`, `ssh`, `adb`, `sshfs`, `ip`, `avahi-browse`, `runuser` and `systemctl`.
 No phone, FUSE mount, systemd or root is involved; the stubs record what was called and
-are told whether to fail, so the check covers which condition triggers a restart, that a
-mount left behind is cleared (or kept as degraded) before sshfs sees it, and that a
-Wi-Fi-down phone still mounts and probes through `127.0.0.1` when adb is attached. It
-fails if the watchdog stops probing the mount or stops trying the adb route, which are
-the regressions it exists for:
+are told whether to fail. It asserts that the mount and watchdog use the host the
+resolver wrote, that a moving route is followed, that a dead mount is restarted, that the
+tether path never runs `adb tcpip`, and that each failure prints its own message
+(isolation, wrong subnet, refused port, unauthorized key, changed host key). The module
+check also evaluates the options and the generated unit:
 
 ```console
 $ nix build -L .#checks.x86_64-linux.self-heal
+$ nix build -L .#checks.x86_64-linux.module
 ```
 
 ## Standalone helper
 
-The pre-mount script is exposed as a package for debugging:
+The resolver is exposed as a package for debugging. It prints the route it picked or the
+reason none answered:
 
 ```console
-$ nix run github:MBanucu/phone-termux-mount#phone-termux-link
-$ PHONE_PORT=8022 PHONE_USER=u0_a514 nix run .#phone-termux-link
+$ nix run github:MBanucu/phone-termux-mount#phone-termux-probe
+$ PHONE_PORT=8022 PHONE_USER=u0_a514 PHONE_STATE_DIR=/tmp/probe nix run .#phone-termux-probe
 
 $ nix run github:MBanucu/phone-termux-mount#phone-connect
 ```
