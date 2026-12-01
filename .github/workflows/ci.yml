@@ -19,3 +19,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v30
       - run: nix flake check -L
+
+  commitlint:
+    name: conventional commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The range check needs the base commit, not a shallow tip.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-save @commitlint/cli @commitlint/config-conventional
+      # A squash merge uses the PR title as the commit subject, so lint it too.
+      - name: lint the pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$TITLE" | ./node_modules/.bin/commitlint
+      # Catches a rebase or merge commit whose individual messages do not conform.
+      - name: lint every commit in the pull request
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: ./node_modules/.bin/commitlint --from "$BASE" --to "$HEAD"
