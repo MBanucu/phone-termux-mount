@@ -12,6 +12,16 @@ Entries describe what was wrong and what it is now, not a diff summary. Until
 
 Nothing yet.
 
+## [0.2.2] - 2026-12-01
+
+### Fixed
+
+- The standalone helpers named no version. Their packages imported
+  `lib/resolve.nix` without a version, so `nix run .#phone-termux-probe` — the
+  command the troubleshooting section gives — printed `resolver unknown:` while
+  the module beside it knew its number. They print the flake's version now, as
+  the unit's resolver already did.
+
 ## [0.2.1] - 2026-12-01
 
 ### Added
@@ -129,7 +139,8 @@ Nothing yet.
   on `/dev/null`-grade trust. The loopback adb route keeps verification off
   because its transport is the cable.
 
-[Unreleased]: https://github.com/MBanucu/phone-termux-mount/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/MBanucu/phone-termux-mount/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/MBanucu/phone-termux-mount/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/MBanucu/phone-termux-mount/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/MBanucu/phone-termux-mount/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MBanucu/phone-termux-mount/releases/tag/v0.1.0
