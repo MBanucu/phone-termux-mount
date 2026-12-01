@@ -11,8 +11,13 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # The release number is written once, in ./version; a check below keeps it
+      # from drifting away from the section CHANGELOG.md announces.
+      version = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./version);
     in
     {
+      inherit version;
+
       nixosModules.default = ./module.nix;
       nixosModules.phone-termux-mount = ./module.nix;
 
@@ -44,6 +49,17 @@
       # phone, FUSE mount, systemd or root: nix flake check
       checks = forAllSystems (pkgs: {
         self-heal = import ./checks.nix { inherit pkgs; };
+
+        # The changelog is what someone reads at a release, so the number it
+        # announces and the one the flake reports have to be the same.
+        version = pkgs.runCommand "phone-termux-version-check" { } ''
+          grep -qE '^## \[${version}\]' ${./CHANGELOG.md} \
+            || {
+              echo "CHANGELOG.md announces no '## [${version}]' section" >&2
+              exit 1
+            }
+          touch $out
+        '';
 
         # The module still evaluates, derives the route list from the old
         # options, and gives the unit one pre-start per responsibility.
