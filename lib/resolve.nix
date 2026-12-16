@@ -6,6 +6,9 @@
 {
   pkgs,
   port ? 8022,
+  # Local port the adb forward listens on. Usually equal to port; differs when
+  # a local proxy owns port instead of adb.
+  adbPort ? port,
   remoteUser ? "u0_a514",
   identityFile ? null,
   routes ? [
@@ -38,6 +41,7 @@ pkgs.writeShellScript "phone-termux-resolve" (
   builtins.readFile (
     pkgs.replaceVars ./resolve.sh {
       port = toString port;
+      adbPort = toString adbPort;
       inherit
         remoteUser
         adbHost

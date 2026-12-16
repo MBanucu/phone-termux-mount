@@ -22,6 +22,7 @@ you would otherwise set up by hand.
 |---|---|
 | `phone-termux-mount.service` | runs as **your user**, sshfs mounting `/data/data/com.termux/files/home` in the foreground. Its `ExecStartPre` first clears a stale mountpoint (see [Troubleshooting](#troubleshooting)), then runs the resolver, which probes the configured routes in order and writes the winner to `/run/phone-termux/route`. The mount re-probes only that host before `exec sshfs`. `ExecStop` unmounts with a lazy fallback, and a mount that stays busy is a degraded stop rather than a failed one |
 | `phone-termux-mount-watchdog.timer` | every 2 min, re-probes the route the resolver wrote and the mountpoint itself; when the route moved it re-runs the resolver once, and when a mount that claims to be `active` no longer answers it restarts the mount unit so it resyncs instead of sitting there dead |
+| `phone-termux-ssh-proxy.service` | when `sshProxy.enable` is on, listens on `sshProxy.host`:`sshProxy.port` (default `127.0.0.1:8022`) and forwards each connection to the route currently in `/run/phone-termux/route`; the listener stays put when the link moves, and adb moves to `adbForwardPort` so it cannot collide |
 
 The mount is started at boot and restarted every 30 s while the phone is unreachable, so
 replugging or rebooting the phone heals on its own. Because sshfs runs as your user,
@@ -115,7 +116,8 @@ imports = [ "${builtins.fetchTarball "https://github.com/MBanucu/phone-termux-mo
 | `user` | — | local account owning the mountpoint and running the mount |
 | `remoteUser` | — | Termux's Linux user (`whoami` in Termux, e.g. `u0_a514`) |
 | `sshHost` | `"127.0.0.1"` | host of the adb forward |
-| `port` | `8022` | sshd and forward port |
+| `port` | `8022` | Termux's sshd port (also the local adb forward port unless `sshProxy` is on) |
+| `adbForwardPort` | `port` (`port + 1` with `sshProxy`) | local loopback port adb forwards from |
 | `remotePath` | `/data/data/com.termux/files/home` | directory to mount |
 | `mountpoint` | `/home/<user>/phone-termux` | where it appears locally |
 | `identityFile` | `/home/<user>/.ssh/id_ed25519_phone` | key authorized in Termux |
@@ -128,6 +130,9 @@ imports = [ "${builtins.fetchTarball "https://github.com/MBanucu/phone-termux-mo
 | `discovery.workers` | `32` | parallel connections during that scan |
 | `watchdog.enable` | `true` | restart the mount when its route or mountpoint stops answering |
 | `watchdog.interval` | `"2min"` | how often the watchdog probes |
+| `sshProxy.enable` | `false` | run a stable local TCP endpoint that follows the resolved route |
+| `sshProxy.host` | `"127.0.0.1"` | address that endpoint listens on |
+| `sshProxy.port` | `port` | port that endpoint listens on |
 | `wifi.host` | — | one phone address on the LAN; alias of the first `wifi.hosts` entry |
 | `wifi.hosts` | `[]` | ordered LAN candidates, tried before discovery |
 | `wifi.port` | `5555` | port adbd listens on in TCP mode, used by `phone-connect` |
@@ -199,12 +204,48 @@ that file rather than deciding again.
   neighbour and gateway of the USB interface. It is discovered from `ip -4 addr` and
   `ip neigh`, so a subnet change on every connect is expected. No adb, no `adb tcpip`,
   and the phone's Wi-Fi may be off.
-- **`adb`** — `adb forward tcp:8022 tcp:8022` on `sshHost`. This is the only route that
-  can start `sshd` remotely, through the bridge app.
+- **`adb`** — `adb forward tcp:8022 tcp:8022` on `sshHost` (`tcp:<adbForwardPort>` to
+  `tcp:<port>` when `sshProxy` is enabled). This is the only route that can start `sshd`
+  remotely, through the bridge app.
 
 A DHCP lease change heals on the next resolver run (mount restart or watchdog interval)
 without a rebuild: the route is keyed by `HostKeyAlias`, not by address, so a new lease
 does not look like a changed host key.
+
+### A stable local endpoint (port 8022)
+
+`sshProxy` keeps one fixed local TCP address alive for tools that expect it — `ssh phone`,
+a saved Herdr machine, or a script with `~/.ssh/config` pinned to `127.0.0.1:8022` —
+without deciding which phone link has to be up:
+
+```nix
+services.phoneTermuxMount.sshProxy.enable = true;
+```
+
+That starts `phone-termux-ssh-proxy.service` on `127.0.0.1:8022` (change it with
+`sshProxy.host` and `sshProxy.port`). Every accepted connection reads
+`/run/phone-termux/route` and forwards to that route's host and port, so:
+
+- on `wifi` or `tether` the proxy connects straight to the phone's sshd;
+- on `adb` it connects to the internal forward on `adbForwardPort` (8023 by default),
+  which the resolver creates as `adb -s <serial> forward tcp:8023 tcp:8022`; the old
+  `tcp:8022` forward is removed when that separate port is in use;
+- a link change needs no proxy restart, because the next connection reads the new route
+  file.
+
+The mount watchdog and resolver still do the healing: when the current route stops
+answering, the watchdog re-resolves, updates `/run/phone-termux/route` and restarts the
+mount if needed. The proxy follows that file. If an adb server restart drops the forward,
+the next resolver run (the watchdog interval or the mount's retry) recreates it.
+
+With `sshProxy` off (the default), `adbForwardPort` equals `port` and the module behaves
+exactly as before.
+
+```console
+$ systemctl status phone-termux-ssh-proxy
+$ journalctl -u phone-termux-ssh-proxy -e
+$ ssh -p 8022 u0_a514@127.0.0.1 true    # whichever route is currently resolved
+```
 
 ### Cable-free ADB (the `phone-connect` helper)
 
@@ -283,6 +324,18 @@ network, `sshd` starts, and the mount reconnects. What is *not* covered is `Term
 force-stopped or its data cleared.
 
 ## Troubleshooting
+
+**`ssh phone` on `127.0.0.1:8022` is refused.** Without `sshProxy.enable`, that local
+port exists only while the resolver is using the `adb` route; if Wi-Fi or tether won, no
+forward is created, and adb can also drop a forward after a reconnect. Turn on
+`sshProxy.enable` to own `127.0.0.1:8022` and follow whichever route is resolved, then
+check:
+
+```console
+$ systemctl status phone-termux-ssh-proxy
+$ cat /run/phone-termux/route
+$ journalctl -u phone-termux-ssh-proxy -n 20
+```
 
 **`~/phone-termux` is empty or `ls` hangs.** Read the resolver's diagnosis first — the
 journal, the last SSH error, and the same probe run by hand:
@@ -433,6 +486,12 @@ $ journalctl -u phone-termux-mount-watchdog -n 20
 - `hostKeyChecking = "off"` exists for a throwaway network and is not recommended: the
   address can be reassigned or spoofed, and the host key is the only thing identifying
   the phone.
+- `sshProxy.host` defaults to loopback, so only local clients can reach the proxy. If
+  you change it to a LAN or wildcard address, Termux's sshd becomes reachable from that
+  network; SSH key authentication and host-key checks still apply, and you should
+  restrict the port with the firewall if it is not meant to be shared.
+- The local proxy is a raw TCP forward; it adds no authentication of its own and relies
+  on Termux's sshd for SSH authentication and host-key verification.
 - Everything with access to the local adb server can do the same thing by hand. This
   module automates it, it does not widen access.
 - `identityFile` must be readable by the mounting user and have no passphrase, since the mount happens unattended. Use a key dedicated to this mount.
@@ -442,13 +501,15 @@ $ journalctl -u phone-termux-mount-watchdog -n 20
 `nix flake check` exercises the resolver and the self-heal scripts — the pre-mount clear,
 the unmount fallback, route selection (`wifi`, `tether`, `adb`), the USB-tether peer
 discovery, the watchdog's decision and every diagnostic row — with stubbed `findmnt`,
-`fusermount3`, `ssh`, `adb`, `sshfs`, `ip`, `avahi-browse`, `runuser` and `systemctl`.
-No phone, FUSE mount, systemd or root is involved; the stubs record what was called and
-are told whether to fail. It asserts that the mount and watchdog use the host the
-resolver wrote, that a moving route is followed, that a dead mount is restarted, that the
-tether path never runs `adb tcpip`, and that each failure prints its own message
-(isolation, wrong subnet, refused port, unauthorized key, changed host key). The module
-check also evaluates the options and the generated unit:
+`fusermount3`, `ssh`, `adb`, `sshfs`, `ip`, `avahi-browse`, `runuser`, `socat` and
+`systemctl`. No phone, FUSE mount, systemd or root is involved; the stubs record what was
+called and are told whether to fail. It asserts that the mount and watchdog use the host
+the resolver wrote, that a moving route is followed, that a dead mount is restarted, that
+the tether path never runs `adb tcpip`, that the proxy follows a changed route file and
+refuses a missing one, that a separate adb port clears the old local forward, and that
+each failure prints its own message (isolation, wrong subnet, refused port, unauthorized
+key, changed host key). The module check also evaluates the options and the generated
+units, including the proxy service and its separate adb port:
 
 ```console
 $ nix build -L .#checks.x86_64-linux.self-heal

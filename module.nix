@@ -73,6 +73,7 @@ let
       knownHostsFile
       hostKeyChecking
       ;
+    adbPort = cfg.adbForwardPort;
     discovery = cfg.discovery.enable;
     discoveryWorkers = cfg.discovery.workers;
     version = moduleVersion;
@@ -129,6 +130,13 @@ let
     unit = "phone-termux-mount.service";
     systemdPackage = config.systemd.package;
   };
+
+  proxy = import ./lib/proxy.nix {
+    inherit pkgs;
+    inherit (cfg) stateDir;
+    listenHost = cfg.sshProxy.host;
+    listenPort = cfg.sshProxy.port;
+  };
 in
 {
   options.services.phoneTermuxMount = {
@@ -160,7 +168,23 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 8022;
-      description = "Port for the adb forward and Termux's sshd (both sides use the same number).";
+      description = "Port for Termux's sshd. The adb forward uses this locally too unless `sshProxy` is enabled.";
+    };
+
+    adbForwardPort = lib.mkOption {
+      type = lib.types.port;
+      default = if cfg.sshProxy.enable then cfg.port + 1 else cfg.port;
+      defaultText = lib.literalExpression ''
+        if config.services.phoneTermuxMount.sshProxy.enable
+        then config.services.phoneTermuxMount.port + 1
+        else config.services.phoneTermuxMount.port
+      '';
+      description = ''
+        Local loopback port the adb route forwards from (`tcp:<adbForwardPort>`
+        to `tcp:<port>` on the phone). Enabling `sshProxy` moves it one above
+        `port` by default, so the proxy can own the advertised port without
+        colliding with adb's forward.
+      '';
     };
 
     remotePath = lib.mkOption {
@@ -320,6 +344,27 @@ in
       };
     };
 
+    sshProxy = {
+      enable = lib.mkEnableOption ''
+        a self-healing local TCP proxy that follows the resolved route, so a
+        fixed local address reaches Termux's sshd over whichever link is up'';
+
+      host = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = ''
+          Local address the SSH proxy listens on. Keep it on loopback unless
+          you intend to expose Termux's sshd to the network.
+        '';
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = cfg.port;
+        description = "Local port the SSH proxy listens on.";
+      };
+    };
+
     wifi = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -384,6 +429,10 @@ in
         assertion = !(builtins.elem "wifi" routes) || wifiHosts != [ ] || cfg.discovery.enable;
         message = "The wifi route needs services.phoneTermuxMount.wifi.hosts (or wifi.host), or discovery.enable = true.";
       }
+      {
+        assertion = !cfg.sshProxy.enable || cfg.sshProxy.port != cfg.adbForwardPort;
+        message = "services.phoneTermuxMount.sshProxy.port must differ from adbForwardPort when the SSH proxy is enabled.";
+      }
     ];
 
     # `programs.adb` was removed in NixOS 26.05 (systemd 258 ships the uaccess
@@ -441,6 +490,23 @@ in
         Unit = "phone-termux-mount-watchdog.service";
         OnBootSec = "2min";
         OnUnitActiveSec = cfg.watchdog.interval;
+      };
+    };
+
+    # A fixed local endpoint for ssh, Herdr and anything else that should not
+    # care whether the phone is on Wi-Fi, tether or adb. Each connection reads
+    # the resolver's route file, so a link change needs no proxy restart.
+    systemd.services.phone-termux-ssh-proxy = lib.mkIf cfg.sshProxy.enable {
+      description = "Stable local SSH endpoint for the phone (follows ${cfg.stateDir}/route)";
+      after = [ "phone-termux-mount.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "simple";
+        User = username;
+        Environment = [ "PHONE_TERMUX_MODULE_VERSION=${moduleVersion}" ];
+        ExecStart = proxy.listener;
+        Restart = "always";
+        RestartSec = "5s";
       };
     };
   };
