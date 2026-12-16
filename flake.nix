@@ -112,11 +112,23 @@
               transport = "direct";
               wifi.hosts = [ "192.0.2.1" ];
             };
+            proxyEval = evalWith {
+              routes = [
+                "wifi"
+                "adb"
+              ];
+              wifi.hosts = [ "192.0.2.1" ];
+              sshProxy.enable = true;
+            };
+            proxySvc = proxyEval.config.systemd.services.phone-termux-ssh-proxy;
+            proxyOpts = proxyEval.config.services.phoneTermuxMount;
+            proxyResolver = builtins.elemAt proxyEval.config.systemd.services.phone-termux-mount.serviceConfig.ExecStartPre 1;
           in
           pkgs.runCommand "phone-termux-module-check" { } ''
             test "${svc.description}" = "Termux home from the phone (sshfs over wifi/tether/adb)"
             test "${toString (builtins.length svc.serviceConfig.ExecStartPre)}" = "2"
             test "${opts.mountpoint}" = "/home/tester/phone-termux"
+            test "${toString opts.adbForwardPort}" = "8022"
             case "${svc.serviceConfig.ExecStart}" in
               *phone-termux-mount*) ;;
               *) echo "unexpected ExecStart: ${svc.serviceConfig.ExecStart}" >&2; exit 1 ;;
@@ -136,6 +148,15 @@
             # forward, direct is the network routes with no forward.
             grep -q 'routes="''${PHONE_ROUTES:-adb}"' ${usbResolver}
             grep -q 'routes="''${PHONE_ROUTES:-wifi tether}"' ${directResolver}
+            # With the proxy on, adb moves to its own loopback port and the
+            # proxy service owns the stable local endpoint.
+            test "${toString proxyOpts.adbForwardPort}" = "8023"
+            grep -q 'adb_port="''${PHONE_ADB_PORT:-8023}"' ${proxyResolver}
+            case "${proxySvc.serviceConfig.ExecStart}" in
+              *phone-termux-ssh-proxy*) ;;
+              *) echo "unexpected proxy ExecStart: ${proxySvc.serviceConfig.ExecStart}" >&2; exit 1 ;;
+            esac
+            grep -q 'TCP-LISTEN:8022,bind=127.0.0.1,reuseaddr,fork' ${proxySvc.serviceConfig.ExecStart}
             touch $out
           '';
       });

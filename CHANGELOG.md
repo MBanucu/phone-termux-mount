@@ -10,7 +10,16 @@ Entries describe what was wrong and what it is now, not a diff summary. Until
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `sshProxy` option: a systemd-managed local TCP endpoint (`127.0.0.1:8022` by
+  default) that reads `/run/phone-termux/route` on every connection and forwards
+  to whichever link is up, so `ssh phone` and saved remote-machine profiles keep
+  working across Wi-Fi, USB tethering and adb. Enabling it moves the adb forward
+  to `adbForwardPort` (`port + 1` by default) and clears the old `tcp:<port>`
+  forward so the proxy can own the advertised port. Covered by the stubbed
+  checks, including route changes, a missing route, listener options and the
+  separate adb port.
 
 ## [0.2.2] - 2026-12-01
 

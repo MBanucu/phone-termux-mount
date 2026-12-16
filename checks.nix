@@ -46,12 +46,16 @@ let
     cat > $out/ssh <<'EOF'
     #!/bin/sh
     host=""
+    port=""
+    prev=""
     for arg in "$@"; do
+      if [ "$prev" = "-p" ]; then port="$arg"; fi
+      prev="$arg"
       case "$arg" in
         *@*) host="''${arg#*@}" ;;
       esac
     done
-    echo "ssh $host" >> "''${FAKE_LOG:?}"
+    echo "ssh $host:$port" >> "''${FAKE_LOG:?}"
     for bad in ''${FAKE_SSH_REFUSED_HOSTS:-}; do
       if [ "$bad" = "$host" ]; then
         printf 'Connection refused\n' >&2
@@ -93,6 +97,12 @@ let
     cat > $out/sshfs <<'EOF'
     #!/bin/sh
     echo "sshfs $*" >> "''${FAKE_LOG:?}"
+    exit 0
+    EOF
+
+    cat > $out/socat <<'EOF'
+    #!/bin/sh
+    echo "socat $*" >> "''${FAKE_LOG:?}"
     exit 0
     EOF
 
@@ -147,6 +157,28 @@ let
   resolve = import ./lib/resolve.nix {
     inherit pkgs;
     port = 8022;
+    remoteUser = "u0_a1";
+    identityFile = "/dev/null";
+    routes = [
+      "wifi"
+      "adb"
+    ];
+    wifiHosts = [ "192.0.2.1" ];
+    adbHost = "127.0.0.1";
+    startSshd = true;
+    discovery = false;
+    stateDir = stateDir;
+    knownHostsFile = "/tmp/known";
+    ssh = "${stubs}/ssh";
+    adb = "${stubs}/adb";
+    ip = "${stubs}/ip";
+    avahiBrowse = "${stubs}/avahi-browse";
+  };
+
+  resolveProxy = import ./lib/resolve.nix {
+    inherit pkgs;
+    port = 8022;
+    adbPort = 18022;
     remoteUser = "u0_a1";
     identityFile = "/dev/null";
     routes = [
@@ -226,6 +258,13 @@ let
     identityFile = "/dev/null";
     adbHost = "127.0.0.1";
     knownHostsFile = "/tmp/known";
+  };
+
+  proxy = import ./lib/proxy.nix {
+    inherit pkgs stateDir;
+    listenHost = "127.0.0.1";
+    listenPort = 8022;
+    socat = "${stubs}/socat";
   };
 in
 pkgs.runCommand "phone-termux-self-heal-check" { } ''
@@ -307,6 +346,18 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
       || fail "did not write the adb route: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
     grep -qF 'adb -s XPLO123 forward tcp:8022 tcp:8022' "$FAKE_LOG" \
       || fail "did not create the forward: $(cat "$FAKE_LOG")"
+
+    echo "--- resolver: a separate adb port keeps the local proxy port free ---"
+    reset
+    FAKE_SSH_FAIL_HOSTS=192.0.2.1 FAKE_SSH_ADB_RC=0 ${resolveProxy}
+    grep -qx '127.0.0.1 18022 adb' "$PHONE_STATE_DIR/route" \
+      || fail "did not write the proxy adb route: $(cat "$PHONE_STATE_DIR/route" 2>/dev/null)"
+    grep -qF 'adb -s XPLO123 forward --remove tcp:8022' "$FAKE_LOG" \
+      || fail "did not clear the old local forward: $(cat "$FAKE_LOG")"
+    grep -qF 'adb -s XPLO123 forward tcp:18022 tcp:8022' "$FAKE_LOG" \
+      || fail "did not create the separate adb forward: $(cat "$FAKE_LOG")"
+    grep -qxF 'ssh 127.0.0.1:18022' "$FAKE_LOG" \
+      || fail "did not probe the separate adb port: $(cat "$FAKE_LOG")"
 
     echo "--- resolver: a USB tether peer is discovered, not configured ---"
     reset
@@ -449,6 +500,35 @@ pkgs.runCommand "phone-termux-self-heal-check" { } ''
       *"no resolved route"*) ;;
       *) fail "did not explain the missing route: $msg" ;;
     esac
+
+    echo "--- proxy: every connection follows the written route ---"
+    reset
+    printf '192.0.2.1 8022 wifi\n' >"$PHONE_STATE_DIR/route"
+    PHONE_STATE_DIR=$PHONE_STATE_DIR ${proxy.connect}
+    grep -qxF 'socat - TCP:192.0.2.1:8022' "$FAKE_LOG" \
+      || fail "did not forward to the wifi route: $(cat "$FAKE_LOG")"
+    reset
+    printf '127.0.0.1 18022 adb\n' >"$PHONE_STATE_DIR/route"
+    PHONE_STATE_DIR=$PHONE_STATE_DIR ${proxy.connect}
+    grep -qxF 'socat - TCP:127.0.0.1:18022' "$FAKE_LOG" \
+      || fail "did not follow the route to the adb forward: $(cat "$FAKE_LOG")"
+
+    echo "--- proxy: no route means the connection is refused ---"
+    reset
+    if msg=$(PHONE_STATE_DIR=$PHONE_STATE_DIR ${proxy.connect} 2>&1); then
+      fail "tried to forward without a resolved route"
+    fi
+    [ ! -s "$FAKE_LOG" ] || fail "called socat without a route: $(cat "$FAKE_LOG")"
+    case "$msg" in
+      *"no resolved route"*) ;;
+      *) fail "did not explain the missing route: $msg" ;;
+    esac
+
+    echo "--- proxy: the listener binds the configured local endpoint ---"
+    reset
+    ${proxy.listener}
+    grep -qF 'socat TCP-LISTEN:8022,bind=127.0.0.1,reuseaddr,fork EXEC:' "$FAKE_LOG" \
+      || fail "did not bind the local endpoint: $(cat "$FAKE_LOG")"
 
     echo "--- watchdog: healthy route and mount are left alone ---"
     reset

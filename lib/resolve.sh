@@ -11,6 +11,7 @@ set -eu
 export PATH="@path@:$PATH"
 
 port="${PHONE_PORT:-@port@}"
+adb_port="${PHONE_ADB_PORT:-@adbPort@}"
 remote_user="${PHONE_USER:-@remoteUser@}"
 key="${PHONE_KEY:-@key@}"
 adb_host="${PHONE_ADB_HOST:-@adbHost@}"
@@ -57,39 +58,41 @@ note() { echo "$*" >&2; }
 
 # --- probing ---------------------------------------------------------------
 
-probe() { # host
+probe() { # host [port]
+  host="$1"
+  target_port="${2:-$port}"
   : > "$last_err"
   case " $tried " in
-    *" $1 "*) ;;
-    *) tried="$tried $1" ;;
+    *" $host "*) ;;
+    *) tried="$tried $host" ;;
   esac
   rc=0
-  if [ "$1" = "$adb_host" ]; then
-    "$ssh" -p "$port" -o BatchMode=yes -o ConnectTimeout=4 \
+  if [ "$host" = "$adb_host" ]; then
+    "$ssh" -p "$target_port" -o BatchMode=yes -o ConnectTimeout=4 \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err" || rc=$?
+      ${key:+-i "$key"} "$remote_user@$host" true 2>"$last_err" || rc=$?
   else
-    "$ssh" -p "$port" -o BatchMode=yes -o ConnectTimeout=4 \
+    "$ssh" -p "$target_port" -o BatchMode=yes -o ConnectTimeout=4 \
       -o HostKeyAlias=phone-termux \
       -o UserKnownHostsFile="$known_hosts" \
       -o StrictHostKeyChecking="$hkc" \
-      ${key:+-i "$key"} "$remote_user@$1" true 2>"$last_err" || rc=$?
+      ${key:+-i "$key"} "$remote_user@$host" true 2>"$last_err" || rc=$?
   fi
   # Keep what every host said, not only the last one: a refused sshd on Wi-Fi
   # must not be hidden by the adb forward timing out afterwards.
   if [ "$rc" -ne 0 ]; then
     {
-      printf '### %s\n' "$1"
+      printf '### %s\n' "$host"
       cat "$last_err"
     } >>"$errors"
   fi
   return "$rc"
 }
 
-found() { # host route
-  printf '%s %s %s\n' "$1" "$port" "$2" >"$route_file.tmp"
+found() { # host port route
+  printf '%s %s %s\n' "$1" "$2" "$3" >"$route_file.tmp"
   mv "$route_file.tmp" "$route_file"
-  echo "route: $2 via $1:$port"
+  echo "route: $3 via $1:$2"
 }
 
 # --- adb -------------------------------------------------------------------
@@ -104,9 +107,15 @@ try_adb() {
     note "adb: no device attached"
     return 1
   fi
-  "$adb" -s "$serial" forward "tcp:$port" "tcp:$port" >/dev/null 2>&1 || true
-  if probe "$adb_host"; then
-    found "$adb_host" adb
+  if [ "$adb_port" != "$port" ]; then
+    # This module used to forward tcp:$port to tcp:$port. When a local SSH
+    # proxy owns $port instead, a forward left behind by adb would collide
+    # with the listener.
+    "$adb" -s "$serial" forward --remove "tcp:$port" >/dev/null 2>&1 || true
+  fi
+  "$adb" -s "$serial" forward "tcp:$adb_port" "tcp:$port" >/dev/null 2>&1 || true
+  if probe "$adb_host" "$adb_port"; then
+    found "$adb_host" "$adb_port" adb
     return 0
   fi
   if [ "$start_sshd" = 1 ]; then
@@ -115,8 +124,8 @@ try_adb() {
       -n com.termux.adbbridge/.Bridge --es cmd 'sshd' >/dev/null 2>&1 || true
     for _ in $(seq 1 10); do
       sleep 1
-      if probe "$adb_host"; then
-        found "$adb_host" adb
+      if probe "$adb_host" "$adb_port"; then
+        found "$adb_host" "$adb_port" adb
         return 0
       fi
     done
@@ -154,7 +163,7 @@ tether_hosts() {
 try_tether() {
   for candidate in $(tether_hosts); do
     if probe "$candidate"; then
-      found "$candidate" tether
+      found "$candidate" "$port" tether
       return 0
     fi
     note "tether: $candidate did not answer"
@@ -273,7 +282,7 @@ try_wifi() {
   fi
   for candidate in $candidates; do
     if probe "$candidate"; then
-      found "$candidate" wifi
+      found "$candidate" "$port" wifi
       return 0
     fi
     note "wifi: $candidate did not answer"
